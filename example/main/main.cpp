@@ -123,6 +123,30 @@ static void device_task(void* params) {
         return;
     }
 
+#if RELAY_ENABLE_CONFIG
+    // --- Test config.get() ---
+    device->config_mgr.get([](relay_err_t err, const char* data, size_t len) {
+        if (err == RELAY_OK) {
+            ESP_LOGI(TAG, "Config GET response: %.*s", (int)len, data);
+        } else {
+            ESP_LOGE(TAG, "Config GET failed: %d", err);
+        }
+    });
+
+    // --- Test config.set() ---
+    cJSON* new_config = cJSON_CreateObject();
+    cJSON_AddNumberToObject(new_config, "sample_rate", 10);
+    cJSON_AddBoolToObject(new_config, "debug", true);
+    device->config_mgr.set(new_config, [](relay_err_t err) {
+        if (err == RELAY_OK) {
+            ESP_LOGI(TAG, "Config SET success");
+        } else {
+            ESP_LOGE(TAG, "Config SET failed: %d", err);
+        }
+    });
+    cJSON_Delete(new_config);
+#endif
+
 #if RELAY_ENABLE_COMMAND
     device->command.listen("reboot", [](const cJSON* data) {
         char* str = cJSON_PrintUnformatted(data);

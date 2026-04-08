@@ -351,9 +351,15 @@ inline relay_err_t RpcManager::off(const char* name) {
 
 // --- ConfigManager ---
 #if RELAY_ENABLE_CONFIG
+// Static callback slots for config (one-shot)
+static relay_config_get_cb_t s_config_get_cb_ = nullptr;
+static relay_config_set_cb_t s_config_set_cb_ = nullptr;
+
 inline relay_err_t ConfigManager::get(relay_config_get_cb_t callback) {
     if (!transport_->is_connected()) return RELAY_ERR_NOT_CONNECTED;
     if (!callback) return RELAY_ERR_VALIDATION;
+
+    s_config_get_cb_ = callback;
 
     char subject[RELAY_MAX_SUBJECT_LEN];
     relay::internal::subject_config_get(subject, sizeof(subject), transport_->get_org_id());
@@ -362,28 +368,46 @@ inline relay_err_t ConfigManager::get(relay_config_get_cb_t callback) {
     snprintf(payload, sizeof(payload), "{\"id\":\"%s\"}", transport_->get_device_id());
 
     return transport_->request(subject, payload, [](NATS::msg msg) {
-        // Config response - non-capturing lambda for C callback compat
-        if (msg.data && msg.size > 0) {
-            RELAY_LOGI("relay-config", "Config response: %.*s", msg.size, msg.data);
+        if (s_config_get_cb_) {
+            if (msg.data && msg.size > 0) {
+                s_config_get_cb_(RELAY_OK, msg.data, msg.size);
+            } else {
+                s_config_get_cb_(RELAY_ERR_TIMEOUT, nullptr, 0);
+            }
+            s_config_get_cb_ = nullptr;
         }
     });
 }
 
-inline relay_err_t ConfigManager::set(const char* json_data, relay_config_set_cb_t callback) {
+inline relay_err_t ConfigManager::set(const cJSON* data, relay_config_set_cb_t callback) {
     if (!transport_->is_connected()) return RELAY_ERR_NOT_CONNECTED;
-    if (!json_data || !callback) return RELAY_ERR_VALIDATION;
+    if (!data || !callback) return RELAY_ERR_VALIDATION;
+
+    s_config_set_cb_ = callback;
 
     char subject[RELAY_MAX_SUBJECT_LEN];
     relay::internal::subject_config_set(subject, sizeof(subject), transport_->get_org_id());
 
-    char payload[RELAY_CONFIG_MAX_SIZE];
-    int n = snprintf(payload, sizeof(payload),
-                     "{\"id\":\"%s\",\"config\":%s}", transport_->get_device_id(), json_data);
-    if (n < 0 || (size_t)n >= sizeof(payload)) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    // Build {"id": "<deviceId>", "config": <cJSON>}
+    cJSON* wrapper = cJSON_CreateObject();
+    cJSON_AddStringToObject(wrapper, "id", transport_->get_device_id());
+    cJSON_AddItemToObject(wrapper, "config", cJSON_Duplicate(data, 1));
+    char* payload = cJSON_PrintUnformatted(wrapper);
+    cJSON_Delete(wrapper);
+    if (!payload) return RELAY_ERR_PAYLOAD_TOO_LARGE;
 
-    return transport_->request(subject, payload, [](NATS::msg msg) {
-        RELAY_LOGI("relay-config", "Config set response received");
+    relay_err_t err = transport_->request(subject, payload, [](NATS::msg msg) {
+        if (s_config_set_cb_) {
+            if (msg.data && msg.size > 0) {
+                s_config_set_cb_(RELAY_OK);
+            } else {
+                s_config_set_cb_(RELAY_ERR_TIMEOUT);
+            }
+            s_config_set_cb_ = nullptr;
+        }
     });
+    free(payload);
+    return err;
 }
 #endif
 
