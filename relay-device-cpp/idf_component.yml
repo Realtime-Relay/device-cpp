@@ -1,0 +1,5 @@
+version: 0.1.0
+description: RelayX C++ Device SDK for ESP32 / FreeRTOS
+license: MIT
+dependencies:
+  idf: ">=5.0"

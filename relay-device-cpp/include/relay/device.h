@@ -1,0 +1,535 @@
+#ifndef RELAY_DEVICE_H
+#define RELAY_DEVICE_H
+
+#include "relay/types.h"
+#include "relay/errors.h"
+#include "relay/internal/transport.h"
+#include "relay/internal/msgpack.h"
+#include "relay/internal/json_to_msgpack.h"
+#include "cJSON.h"
+#include "relay/connection.h"
+#include "relay/internal/callback_dispatch.h"
+
+#if RELAY_ENABLE_TIME
+#include "relay/time.h"
+#endif
+#if RELAY_ENABLE_TELEMETRY
+#include "relay/telemetry.h"
+#endif
+#if RELAY_ENABLE_EVENT
+#include "relay/event.h"
+#endif
+#if RELAY_ENABLE_COMMAND
+#include "relay/command.h"
+#endif
+#if RELAY_ENABLE_RPC
+#include "relay/rpc.h"
+#endif
+#if RELAY_ENABLE_CONFIG
+#include "relay/config.h"
+#endif
+
+#include "espidf_nats.h"
+#include <esp_log.h>
+#include "esp_crt_bundle.h"
+
+// ============================================================================
+// Inline implementations for subsystem methods
+// (defined here so RelayTransport is fully visible)
+// ============================================================================
+
+// --- ConnectionManager ---
+inline relay_err_t ConnectionManager::on_status(relay_status_cb_t callback) {
+    if (!callback) return RELAY_ERR_VALIDATION;
+    transport_->on_status(callback);
+    return RELAY_OK;
+}
+
+inline bool ConnectionManager::is_connected() const {
+    return transport_->is_connected();
+}
+
+// --- TelemetryManager ---
+#if RELAY_ENABLE_TELEMETRY
+inline relay_err_t TelemetryManager::publish_number(const char* metric, double value) {
+    relay_err_t err = validate_metric(metric, RELAY_FIELD_NUMBER);
+    if (err != RELAY_OK) return err;
+    uint8_t buf[RELAY_MAX_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(2);
+    w.write_str("value");
+    w.write_double(value);
+    w.write_str("timestamp");
+    w.write_int(get_timestamp());
+    if (w.has_error()) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    return publish_metric_bin(metric, w.data(), w.size());
+}
+
+inline relay_err_t TelemetryManager::publish_string(const char* metric, const char* value) {
+    relay_err_t err = validate_metric(metric, RELAY_FIELD_STRING);
+    if (err != RELAY_OK) return err;
+    uint8_t buf[RELAY_MAX_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(2);
+    w.write_str("value");
+    w.write_str(value);
+    w.write_str("timestamp");
+    w.write_int(get_timestamp());
+    if (w.has_error()) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    return publish_metric_bin(metric, w.data(), w.size());
+}
+
+inline relay_err_t TelemetryManager::publish_bool(const char* metric, bool value) {
+    relay_err_t err = validate_metric(metric, RELAY_FIELD_BOOLEAN);
+    if (err != RELAY_OK) return err;
+    uint8_t buf[RELAY_MAX_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(2);
+    w.write_str("value");
+    w.write_bool(value);
+    w.write_str("timestamp");
+    w.write_int(get_timestamp());
+    if (w.has_error()) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    return publish_metric_bin(metric, w.data(), w.size());
+}
+
+inline relay_err_t TelemetryManager::publish_json(const char* metric, const cJSON* json_value) {
+    relay_err_t err = validate_metric(metric, RELAY_FIELD_JSON);
+    if (err != RELAY_OK) return err;
+    uint8_t buf[RELAY_MAX_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(2);
+    w.write_str("value");
+    if (!relay::internal::CJsonToMsgpack::convert(w, json_value)) return RELAY_ERR_VALIDATION;
+    w.write_str("timestamp");
+    w.write_int(get_timestamp());
+    if (w.has_error()) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    return publish_metric_bin(metric, w.data(), w.size());
+}
+
+inline relay_err_t TelemetryManager::validate_metric(const char* metric, relay_field_type_t expected_type) {
+    if (!relay::internal::validate_token(metric)) return RELAY_ERR_VALIDATION;
+    const relay_schema_t* schema = transport_->get_schema();
+    if (!schema) return RELAY_OK;
+    for (size_t i = 0; i < schema->count; i++) {
+        if (strcmp(schema->fields[i].name, metric) == 0) {
+            return (schema->fields[i].type == expected_type) ? RELAY_OK : RELAY_ERR_VALIDATION;
+        }
+    }
+    return RELAY_ERR_VALIDATION;
+}
+
+inline relay_err_t TelemetryManager::publish_metric_bin(const char* metric, const uint8_t* data, size_t len) {
+    char subject[RELAY_MAX_SUBJECT_LEN];
+    relay_err_t err = relay::internal::subject_telemetry(
+        subject, sizeof(subject),
+        transport_->get_org_id(), transport_->get_env(),
+        transport_->get_device_id(), metric);
+    if (err != RELAY_OK) return err;
+    return transport_->publish_binary(subject, data, len);
+}
+
+inline int64_t TelemetryManager::get_timestamp() {
+#if RELAY_ENABLE_TIME
+    if (time_mgr_) return time_mgr_->now();
+#endif
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)tv.tv_usec / 1000LL;
+}
+#endif // RELAY_ENABLE_TELEMETRY
+
+// --- EventManager ---
+#if RELAY_ENABLE_EVENT
+inline relay_err_t EventManager::send_number(const char* event_name, double value) {
+    uint8_t buf[RELAY_MAX_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(2);
+    w.write_str("value");
+    w.write_double(value);
+    w.write_str("timestamp");
+    w.write_int(get_timestamp());
+    if (w.has_error()) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    return send_bin(event_name, w.data(), w.size());
+}
+
+inline relay_err_t EventManager::send_string(const char* event_name, const char* value) {
+    uint8_t buf[RELAY_MAX_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(2);
+    w.write_str("value");
+    w.write_str(value);
+    w.write_str("timestamp");
+    w.write_int(get_timestamp());
+    if (w.has_error()) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    return send_bin(event_name, w.data(), w.size());
+}
+
+inline relay_err_t EventManager::send_bool(const char* event_name, bool value) {
+    uint8_t buf[RELAY_MAX_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(2);
+    w.write_str("value");
+    w.write_bool(value);
+    w.write_str("timestamp");
+    w.write_int(get_timestamp());
+    if (w.has_error()) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    return send_bin(event_name, w.data(), w.size());
+}
+
+inline relay_err_t EventManager::send_json(const char* event_name, const cJSON* json_value) {
+    uint8_t buf[RELAY_MAX_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(2);
+    w.write_str("value");
+    if (!relay::internal::CJsonToMsgpack::convert(w, json_value)) return RELAY_ERR_VALIDATION;
+    w.write_str("timestamp");
+    w.write_int(get_timestamp());
+    if (w.has_error()) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+    return send_bin(event_name, w.data(), w.size());
+}
+
+inline relay_err_t EventManager::send_bin(const char* event_name, const uint8_t* data, size_t len) {
+    if (!relay::internal::validate_token(event_name)) return RELAY_ERR_VALIDATION;
+    char subject[RELAY_MAX_SUBJECT_LEN];
+    relay_err_t err = relay::internal::subject_event(
+        subject, sizeof(subject),
+        transport_->get_org_id(), transport_->get_env(),
+        transport_->get_device_id(), event_name);
+    if (err != RELAY_OK) return err;
+    return transport_->publish_binary(subject, data, len);
+}
+
+inline int64_t EventManager::get_timestamp() {
+#if RELAY_ENABLE_TIME
+    if (time_mgr_) return time_mgr_->now();
+#endif
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)tv.tv_usec / 1000LL;
+}
+#endif
+
+// --- CommandManager ---
+#if RELAY_ENABLE_COMMAND
+inline relay_err_t CommandManager::listen(const char* name, relay_data_cb_t callback) {
+    if (!relay::internal::validate_token(name)) return RELAY_ERR_VALIDATION;
+    if (!callback) return RELAY_ERR_VALIDATION;
+
+    char subject[RELAY_MAX_SUBJECT_LEN];
+    relay_err_t err = relay::internal::subject_command(
+        subject, sizeof(subject),
+        transport_->get_org_id(), transport_->get_env(),
+        transport_->get_device_id(), name);
+    if (err != RELAY_OK) return err;
+
+    // Allocate a dispatch slot and get the corresponding static trampoline
+    int slot = relay::internal::dispatch_alloc_data(callback);
+    if (slot < 0) return RELAY_ERR_BUFFER_FULL;
+
+    sub_cb trampoline = relay::internal::dispatch_get_trampoline(slot);
+    int sid = transport_->subscribe(subject, trampoline);
+    if (sid < 0) {
+        relay::internal::dispatch_free(slot);
+        return RELAY_ERR_SUBSCRIBE_FAILED;
+    }
+
+    // Store slot index as subscription_id for cleanup
+    err = listeners_.add(name, callback, slot);
+    if (err != RELAY_OK) {
+        relay::internal::dispatch_free(slot);
+        return err;
+    }
+
+    RELAY_LOGI("relay-cmd", "Listening for command '%s' on %s", name, subject);
+    return RELAY_OK;
+}
+
+inline relay_err_t CommandManager::off(const char* name) {
+    int slot = -1;
+    relay_err_t err = listeners_.remove(name, &slot);
+    if (err != RELAY_OK) return err;
+    relay::internal::dispatch_free(slot);
+    RELAY_LOGI("relay-cmd", "Stopped listening for command '%s'", name);
+    return RELAY_OK;
+}
+#endif
+
+// --- RpcManager ---
+#if RELAY_ENABLE_RPC
+inline relay_err_t relay_rpc_request_t::respond(const cJSON* data) {
+    if (!_transport || !_reply_subject) return RELAY_ERR_NOT_CONNECTED;
+
+    cJSON* response = cJSON_CreateObject();
+    cJSON_AddStringToObject(response, "status", "ok");
+    if (data) {
+        cJSON_AddItemToObject(response, "data", cJSON_Duplicate(data, 1));
+    } else {
+        cJSON_AddNullToObject(response, "data");
+    }
+
+    char* json_str = cJSON_PrintUnformatted(response);
+    cJSON_Delete(response);
+    if (!json_str) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+
+    NATS* nats = _transport->get_nats();
+    relay_err_t err = RELAY_ERR_NOT_CONNECTED;
+    if (nats) {
+        nats->publish(_reply_subject, json_str);
+        err = RELAY_OK;
+    }
+    free(json_str);
+    return err;
+}
+
+inline relay_err_t relay_rpc_request_t::error(const cJSON* data) {
+    if (!_transport || !_reply_subject) return RELAY_ERR_NOT_CONNECTED;
+
+    cJSON* response = cJSON_CreateObject();
+    cJSON_AddStringToObject(response, "status", "error");
+    if (data) {
+        cJSON_AddItemToObject(response, "data", cJSON_Duplicate(data, 1));
+    } else {
+        cJSON_AddNullToObject(response, "data");
+    }
+
+    char* json_str = cJSON_PrintUnformatted(response);
+    cJSON_Delete(response);
+    if (!json_str) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+
+    NATS* nats = _transport->get_nats();
+    relay_err_t err = RELAY_ERR_NOT_CONNECTED;
+    if (nats) {
+        nats->publish(_reply_subject, json_str);
+        err = RELAY_OK;
+    }
+    free(json_str);
+    return err;
+}
+
+inline relay_err_t RpcManager::listen(const char* name, relay_rpc_cb_t callback) {
+    if (!relay::internal::validate_token(name)) return RELAY_ERR_VALIDATION;
+    if (!callback) return RELAY_ERR_VALIDATION;
+
+    char subject[RELAY_MAX_SUBJECT_LEN];
+    relay_err_t err = relay::internal::subject_rpc(
+        subject, sizeof(subject),
+        transport_->get_org_id(), transport_->get_env(),
+        transport_->get_device_id(), name);
+    if (err != RELAY_OK) return err;
+
+    // Allocate RPC dispatch slot with transport for respond/error
+    int slot = relay::internal::dispatch_alloc_rpc(callback, transport_);
+    if (slot < 0) return RELAY_ERR_BUFFER_FULL;
+
+    sub_cb trampoline = relay::internal::dispatch_get_trampoline(slot);
+    int sid = transport_->subscribe(subject, trampoline);
+    if (sid < 0) {
+        relay::internal::dispatch_free(slot);
+        return RELAY_ERR_SUBSCRIBE_FAILED;
+    }
+
+    err = listeners_.add(name, callback, slot);
+    if (err != RELAY_OK) {
+        relay::internal::dispatch_free(slot);
+        return err;
+    }
+
+    RELAY_LOGI("relay-rpc", "Listening for RPC '%s' on %s", name, subject);
+    return RELAY_OK;
+}
+
+inline relay_err_t RpcManager::off(const char* name) {
+    int slot = -1;
+    relay_err_t err = listeners_.remove(name, &slot);
+    if (err != RELAY_OK) return err;
+    relay::internal::dispatch_free(slot);
+    RELAY_LOGI("relay-rpc", "Stopped listening for RPC '%s'", name);
+    return RELAY_OK;
+}
+#endif
+
+// --- ConfigManager ---
+#if RELAY_ENABLE_CONFIG
+inline relay_err_t ConfigManager::get(relay_config_get_cb_t callback) {
+    if (!transport_->is_connected()) return RELAY_ERR_NOT_CONNECTED;
+    if (!callback) return RELAY_ERR_VALIDATION;
+
+    char subject[RELAY_MAX_SUBJECT_LEN];
+    relay::internal::subject_config_get(subject, sizeof(subject), transport_->get_org_id());
+
+    char payload[128];
+    snprintf(payload, sizeof(payload), "{\"id\":\"%s\"}", transport_->get_device_id());
+
+    return transport_->request(subject, payload, [](NATS::msg msg) {
+        // Config response - non-capturing lambda for C callback compat
+        if (msg.data && msg.size > 0) {
+            RELAY_LOGI("relay-config", "Config response: %.*s", msg.size, msg.data);
+        }
+    });
+}
+
+inline relay_err_t ConfigManager::set(const char* json_data, relay_config_set_cb_t callback) {
+    if (!transport_->is_connected()) return RELAY_ERR_NOT_CONNECTED;
+    if (!json_data || !callback) return RELAY_ERR_VALIDATION;
+
+    char subject[RELAY_MAX_SUBJECT_LEN];
+    relay::internal::subject_config_set(subject, sizeof(subject), transport_->get_org_id());
+
+    char payload[RELAY_CONFIG_MAX_SIZE];
+    int n = snprintf(payload, sizeof(payload),
+                     "{\"id\":\"%s\",\"config\":%s}", transport_->get_device_id(), json_data);
+    if (n < 0 || (size_t)n >= sizeof(payload)) return RELAY_ERR_PAYLOAD_TOO_LARGE;
+
+    return transport_->request(subject, payload, [](NATS::msg msg) {
+        RELAY_LOGI("relay-config", "Config set response received");
+    });
+}
+#endif
+
+// ============================================================================
+// RelayDevice - Main class
+// ============================================================================
+
+class RelayDevice {
+public:
+    // Subsystem accessors (public, declared before private for init order)
+    ConnectionManager connection;
+#if RELAY_ENABLE_TIME
+    TimeManager time;
+#endif
+#if RELAY_ENABLE_TELEMETRY
+    TelemetryManager telemetry;
+#endif
+#if RELAY_ENABLE_EVENT
+    EventManager event;
+#endif
+#if RELAY_ENABLE_COMMAND
+    CommandManager command;
+#endif
+#if RELAY_ENABLE_RPC
+    RpcManager rpc;
+#endif
+#if RELAY_ENABLE_CONFIG
+    ConfigManager config_mgr;
+#endif
+
+    RelayDevice(const relay_device_config_t& config)
+        : connection(&transport_)
+#if RELAY_ENABLE_TIME
+        , time()
+#endif
+#if RELAY_ENABLE_TELEMETRY
+        , telemetry(&transport_
+#if RELAY_ENABLE_TIME
+            , &time
+#endif
+        )
+#endif
+#if RELAY_ENABLE_EVENT
+        , event(&transport_
+#if RELAY_ENABLE_TIME
+            , &time
+#endif
+        )
+#endif
+#if RELAY_ENABLE_COMMAND
+        , command(&transport_)
+#endif
+#if RELAY_ENABLE_RPC
+        , rpc(&transport_)
+#endif
+#if RELAY_ENABLE_CONFIG
+        , config_mgr(&transport_)
+#endif
+        , config_(config)
+        , nats_(nullptr)
+        , transport_()
+    {}
+
+    ~RelayDevice() {
+        disconnect();
+        if (nats_) {
+            delete nats_;
+            nats_ = nullptr;
+        }
+    }
+
+    relay_err_t connect() {
+        if (!config_.api_key || !config_.secret) {
+            return RELAY_ERR_INVALID_CONFIG;
+        }
+
+        s_device_ = this;
+        transport_.set_reconnect_fn(static_reconnect);
+
+        relay_err_t err = create_nats_client();
+        if (err != RELAY_OK) return err;
+
+#if RELAY_ENABLE_TIME
+        time.init();
+#endif
+
+        return transport_.connect(config_);
+    }
+
+    relay_err_t reconnect() {
+        // Tear down old client
+        if (nats_) {
+            delete nats_;
+            nats_ = nullptr;
+        }
+
+        relay_err_t err = create_nats_client();
+        if (err != RELAY_OK) return err;
+
+        return transport_.connect(config_);
+    }
+
+    relay_err_t disconnect() {
+        return transport_.disconnect();
+    }
+
+private:
+    relay_err_t create_nats_client() {
+        nats_tls_config_t tls_config = {};
+        tls_config.enabled = true;
+        tls_config.crt_bundle_attach = (void*)esp_crt_bundle_attach;
+
+        nats_ = NATS::create_websocket_uri(RELAY_NATS_URL, nullptr, nullptr, &tls_config);
+        if (!nats_) {
+            return RELAY_ERR_CONNECT_FAILED;
+        }
+
+        nats_auth_config_t auth = {};
+        auth.type = NATS_AUTH_JWT_NKEY;
+        auth.jwt_nkey.jwt = config_.api_key;
+        auth.jwt_nkey.nkey_seed = config_.secret;
+        nats_->set_auth(&auth);
+        nats_->max_outstanding_pings = RELAY_MAX_OUTSTANDING_PINGS;
+
+        transport_.set_nats(nats_);
+        return RELAY_OK;
+    }
+public:
+
+    void process() {
+        transport_.process();
+    }
+
+private:
+    relay_device_config_t config_;
+    NATS* nats_;
+    RelayTransport transport_;
+
+    static RelayDevice* s_device_;
+
+    static relay_err_t static_reconnect() {
+        if (s_device_) return s_device_->reconnect();
+        return RELAY_ERR_CONNECT_FAILED;
+    }
+};
+
+inline RelayDevice* RelayDevice::s_device_ = nullptr;
+
+#endif // RELAY_DEVICE_H
