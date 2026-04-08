@@ -368,14 +368,48 @@ inline relay_err_t ConfigManager::get(relay_config_get_cb_t callback) {
     snprintf(payload, sizeof(payload), "{\"id\":\"%s\"}", transport_->get_device_id());
 
     return transport_->request(subject, payload, [](NATS::msg msg) {
-        if (s_config_get_cb_) {
-            if (msg.data && msg.size > 0) {
-                s_config_get_cb_(RELAY_OK, msg.data, msg.size);
-            } else {
-                s_config_get_cb_(RELAY_ERR_TIMEOUT, nullptr, 0);
-            }
+        if (!s_config_get_cb_) return;
+
+        if (!msg.data || msg.size <= 0) {
+            s_config_get_cb_(RELAY_ERR_TIMEOUT, nullptr, 0);
             s_config_get_cb_ = nullptr;
+            return;
         }
+
+        // Parse response, extract data.config
+        cJSON* root = cJSON_ParseWithLength(msg.data, msg.size);
+        if (!root) {
+            s_config_get_cb_(RELAY_ERR_VALIDATION, nullptr, 0);
+            s_config_get_cb_ = nullptr;
+            return;
+        }
+
+        cJSON* status = cJSON_GetObjectItem(root, "status");
+        if (!status || !cJSON_IsString(status) ||
+            strcmp(status->valuestring, "DEVICE_CONFIG_FETCH_SUCCESS") != 0) {
+            s_config_get_cb_(RELAY_ERR_VALIDATION, nullptr, 0);
+            cJSON_Delete(root);
+            s_config_get_cb_ = nullptr;
+            return;
+        }
+
+        cJSON* data = cJSON_GetObjectItem(root, "data");
+        cJSON* config_obj = data ? cJSON_GetObjectItem(data, "config") : nullptr;
+
+        if (config_obj) {
+            char* config_str = cJSON_PrintUnformatted(config_obj);
+            if (config_str) {
+                s_config_get_cb_(RELAY_OK, config_str, strlen(config_str));
+                free(config_str);
+            } else {
+                s_config_get_cb_(RELAY_ERR_VALIDATION, nullptr, 0);
+            }
+        } else {
+            s_config_get_cb_(RELAY_OK, "{}", 2);
+        }
+
+        cJSON_Delete(root);
+        s_config_get_cb_ = nullptr;
     });
 }
 
