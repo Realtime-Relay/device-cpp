@@ -25,8 +25,8 @@ static const char* TAG = "relay-example";
 // Configuration
 // ============================================================================
 
-#define WIFI_SSID      "Starlink Enhanced"
-#define WIFI_PASS      "preetham.1964"
+#define WIFI_SSID      "<>"
+#define WIFI_PASS      "<>"
 
 static const relay_device_config_t device_config = {
     .api_key   = "<>",
