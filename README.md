@@ -17,11 +17,11 @@ Then in your `main/CMakeLists.txt`:
 idf_component_register(
     SRCS "main.cpp"
     INCLUDE_DIRS "."
-    REQUIRES relay-device-cpp espidf-nats nvs_flash esp_wifi
+    REQUIRES relay-device-cpp nvs_flash esp_wifi
 )
 ```
 
-The component manager will automatically pull `relay-device-cpp` and its dependencies (including `espidf-nats`) when you run `idf.py build`.
+The component manager will automatically pull `relay-device-cpp` and all its dependencies when you run `idf.py build`.
 
 Requires ESP-IDF v5.0+ (tested on v6.0).
 
@@ -32,7 +32,7 @@ Requires ESP-IDF v5.0+ (tested on v6.0).
 #include "cJSON.h"
 
 relay_device_config_t config = {
-    .api_key = "your-jwt-token",
+    .api_key = "ey...",
     .secret  = "SUAXXXXX...",       // NKey seed
     .mode    = RELAY_MODE_PRODUCTION
 };
