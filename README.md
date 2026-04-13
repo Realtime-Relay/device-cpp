@@ -4,19 +4,14 @@ Official C++ SDK for connecting ESP32 IoT devices to the RelayX platform over NA
 
 ## Installation
 
-Add the `relay-device-cpp` and `espidf-nats` components to your ESP-IDF project:
+Add the following to your project's `main/idf_component.yml`:
 
-```
-your-project/
-  components/
-    espidf-nats/      -> symlink or copy
-    relay-device-cpp/ -> symlink or copy
-  main/
-    CMakeLists.txt
-    main.cpp
+```yaml
+dependencies:
+  relayx/relay-device-cpp: ">=0.1.0"
 ```
 
-In your `main/CMakeLists.txt`:
+Then in your `main/CMakeLists.txt`:
 
 ```cmake
 idf_component_register(
@@ -25,6 +20,8 @@ idf_component_register(
     REQUIRES relay-device-cpp espidf-nats nvs_flash esp_wifi
 )
 ```
+
+The component manager will automatically pull `relay-device-cpp` and its dependencies (including `espidf-nats`) when you run `idf.py build`.
 
 Requires ESP-IDF v5.0+ (tested on v6.0).
 
