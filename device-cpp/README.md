@@ -8,7 +8,7 @@ Add the following to your project's `main/idf_component.yml`:
 
 ```yaml
 dependencies:
-  relayx/relay-device-cpp: ">=0.1.0"
+  relayx/device-cpp: ">=0.1.0"
 ```
 
 Then in your `main/CMakeLists.txt`:
@@ -17,11 +17,11 @@ Then in your `main/CMakeLists.txt`:
 idf_component_register(
     SRCS "main.cpp"
     INCLUDE_DIRS "."
-    REQUIRES relay-device-cpp nvs_flash esp_wifi
+    REQUIRES device-cpp nvs_flash esp_wifi
 )
 ```
 
-The component manager will automatically pull `relay-device-cpp` and all its dependencies when you run `idf.py build`.
+The component manager will automatically pull `device-cpp` and all its dependencies when you run `idf.py build`.
 
 Requires ESP-IDF v5.0+ (tested on v6.0).
 

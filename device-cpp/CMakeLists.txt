@@ -26,7 +26,7 @@ idf_component_register(
 
 if(WEBSOCKET_AVAILABLE)
     target_compile_definitions(${COMPONENT_LIB} INTERFACE CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE=1)
-    message(STATUS "relay-device-cpp: WebSocket support ENABLED")
+    message(STATUS "device-cpp: WebSocket support ENABLED")
 else()
-    message(STATUS "relay-device-cpp: WebSocket support DISABLED")
+    message(STATUS "device-cpp: WebSocket support DISABLED")
 endif()
