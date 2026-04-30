@@ -26,12 +26,12 @@ static const char* TAG = "relay-example";
 // Configuration
 // ============================================================================
 
-#define WIFI_SSID      "Starlink Enhanced"
-#define WIFI_PASS      "preetham.1964"
+#define WIFI_SSID      "<>"
+#define WIFI_PASS      "<>"
 
 static const relay_device_config_t device_config = {
-    .api_key   = "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJhdWQiOiJOQVRTIiwibmFtZSI6IjY5ZjMwMGEyM2U5NzhhYTZjYjVhZTg5NSIsInN1YiI6IlVCMlpNNVJGTlZMNU8yVDdRMlNXM0ZEU1ZLR1lDVkZLS0tGU0pNWk5HU1pQR1BZTFMzR0xNVjZEIiwibmF0cyI6eyJkYXRhIjotMSwicGF5bG9hZCI6LTEsInN1YnMiOi0xLCJwdWIiOnsiZGVueSI6WyI-Il19LCJzdWIiOnsiZGVueSI6WyI-Il19LCJvcmdfZGF0YSI6eyJvcmdfaWQiOiI2OWYyZmRlOTE1OGI2NWUxOTNlOTM4MmQiLCJ2YWxpZGl0eV9rZXkiOiIxZDAzZDJmMy0xZTA1LTQ3OTAtOGY5Zi01MmVmZDliZGJjMTIiLCJyb2xlIjoiREVWSUNFIiwiYXBpX2tleV9pZCI6IjY5ZjMwMGEyM2U5NzhhYTZjYjVhZTg5NSIsImVudiI6InByb2R1Y3Rpb24iLCJpZGVudCI6ImN1cnJlbnQtc2Vuc29yIn0sImlzc3Vlcl9hY2NvdW50IjoiQURFRUxRTTJQU0VTQ0xRM1dUNVRJWlAyNEFURUlJWTJTTlo0QkhMSjY1UU5DR0pMM1pKTlFRVUwiLCJ0eXBlIjoidXNlciIsInZlcnNpb24iOjJ9LCJpc3MiOiJBREVFTFFNMlBTRVNDTFEzV1Q1VElaUDI0QVRFSUlZMlNOWjRCSExKNjVRTkNHSkwzWkpOUVFVTCIsImlhdCI6MTc3NzUzMzA5MSwianRpIjoiV2NVOG9zckRBRTkyYzhIS1NkYVZRcTdVRU0zWmxsR3lTdWR0TU9hSm0rMW94YW1YKzd2Y0NCaDJzbDQyMk1JbEY5VUNmNmJubXgxNk1wQ3U2TnFpYUE9PSJ9.vqcWI_ojYcNhb35xujtpgyv7L9wBxplxMtL8fLXcbbhyiye5DSoWqbbu0eUOwocy_2t0enOzlQfI6U_lOrmaAQ",
-    .secret    = "SUAL4O33TYNIY47ONSO32POZKES5JKXJC2PXKYZMB6C3V2YWHV4EMUHGQQ",
+    .api_key   = "<>",
+    .secret    = "<>",
     .mode      = RELAY_MODE_PRODUCTION
 };
 
