@@ -27,16 +27,43 @@
 #ifndef RELAY_ENABLE_TIME
 #define RELAY_ENABLE_TIME 1
 #endif
+#ifndef RELAY_ENABLE_LOG
+#define RELAY_ENABLE_LOG 1
+#endif
 
 // Buffer size defaults
-#ifndef RELAY_OFFLINE_BUFFER_SIZE
-#define RELAY_OFFLINE_BUFFER_SIZE 10
-#endif
 #ifndef RELAY_MAX_SUBJECT_LEN
 #define RELAY_MAX_SUBJECT_LEN 128
 #endif
 #ifndef RELAY_MAX_PAYLOAD_SIZE
 #define RELAY_MAX_PAYLOAD_SIZE 512
+#endif
+
+// Async publisher (transport-level) — single shared queue + task that
+// services log/telemetry/event publishes. See transport.h for design.
+#ifndef RELAY_PUBLISH_QUEUE_SIZE
+#define RELAY_PUBLISH_QUEUE_SIZE 64
+#endif
+#ifndef RELAY_PUBLISH_PAYLOAD_SIZE
+#define RELAY_PUBLISH_PAYLOAD_SIZE RELAY_MAX_PAYLOAD_SIZE
+#endif
+#ifndef RELAY_PUBLISH_TASK_STACK_SIZE
+#define RELAY_PUBLISH_TASK_STACK_SIZE 4096
+#endif
+#ifndef RELAY_PUBLISH_TASK_PRIORITY
+#define RELAY_PUBLISH_TASK_PRIORITY 1
+#endif
+#ifndef RELAY_PUBLISH_DRAIN_TIMEOUT_MS
+#define RELAY_PUBLISH_DRAIN_TIMEOUT_MS 2000
+#endif
+#ifndef RELAY_PUBLISH_RETRY_COUNT
+#define RELAY_PUBLISH_RETRY_COUNT 3
+#endif
+// Backpressure policy when both pool and queue are full.
+//   0 = DROP_OLDEST (default — newest wins, oldest entry evicted from queue)
+//   1 = DROP_NEWEST (incoming entry dropped, queue unchanged)
+#ifndef RELAY_PUBLISH_BACKPRESSURE
+#define RELAY_PUBLISH_BACKPRESSURE 0
 #endif
 #ifndef RELAY_MAX_SCHEMA_FIELDS
 #define RELAY_MAX_SCHEMA_FIELDS 16
@@ -104,6 +131,12 @@
 // Internal NATS endpoint
 #ifndef RELAY_NATS_URL
 #define RELAY_NATS_URL "wss://api.relay-x.io:4422"
+#endif
+
+// TLS on the NATS transport. Default ON. Set to 0 for local development
+// against a plain ws:// NATS server (no TLS).
+#ifndef RELAY_NATS_TLS
+#define RELAY_NATS_TLS 1
 #endif
 
 // NATS ping settings (fast disconnect detection)

@@ -3,7 +3,10 @@
 
 typedef enum {
     RELAY_OK = 0,
-    RELAY_ERR_BUFFERED,            // Message queued offline (informational)
+    RELAY_ERR_BUFFERED,            // Deprecated: no longer returned. The
+                                   // async publisher queues silently when
+                                   // offline; callers see RELAY_OK on enqueue.
+                                   // Kept for ABI compatibility.
     RELAY_ERR_NOT_CONNECTED,
     RELAY_ERR_TIMEOUT,
     RELAY_ERR_VALIDATION,
@@ -16,7 +19,8 @@ typedef enum {
     RELAY_ERR_BUFFER_FULL,
     RELAY_ERR_SCHEMA_FETCH_FAILED,
     RELAY_ERR_INVALID_CONFIG,
-    RELAY_ERR_PAYLOAD_TOO_LARGE
+    RELAY_ERR_PAYLOAD_TOO_LARGE,
+    RELAY_ERR_INTERNAL             // Allocation / FreeRTOS primitive create failure
 } relay_err_t;
 
 typedef enum {

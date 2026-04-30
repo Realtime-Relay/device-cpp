@@ -28,9 +28,13 @@
 #if RELAY_ENABLE_CONFIG
 #include "relay/config.h"
 #endif
+#if RELAY_ENABLE_LOG
+#include "relay/log.h"
+#endif
 
 #include "espidf_nats.h"
 #include <esp_log.h>
+#include "esp_timer.h"
 #include "esp_crt_bundle.h"
 
 // ============================================================================
@@ -126,7 +130,8 @@ inline relay_err_t TelemetryManager::publish_metric_bin(const char* metric, cons
         transport_->get_org_id(), transport_->get_env(),
         transport_->get_device_id(), metric);
     if (err != RELAY_OK) return err;
-    return transport_->publish_binary(subject, data, len);
+    // Async path — non-blocking, queued via transport's publisher task.
+    return transport_->publish_async(subject, data, len);
 }
 
 inline int64_t TelemetryManager::get_timestamp() {
@@ -197,7 +202,8 @@ inline relay_err_t EventManager::send_bin(const char* event_name, const uint8_t*
         transport_->get_org_id(), transport_->get_env(),
         transport_->get_device_id(), event_name);
     if (err != RELAY_OK) return err;
-    return transport_->publish_binary(subject, data, len);
+    // Async path — non-blocking, queued via transport's publisher task.
+    return transport_->publish_async(subject, data, len);
 }
 
 inline int64_t EventManager::get_timestamp() {
@@ -209,6 +215,90 @@ inline int64_t EventManager::get_timestamp() {
     return (int64_t)tv.tv_sec * 1000LL + (int64_t)tv.tv_usec / 1000LL;
 }
 #endif
+
+// --- LogManager ---
+#if RELAY_ENABLE_LOG
+inline void LogManager::log_va(relay_log_level_t level, const char* fmt, va_list args) {
+    if (!fmt) return;
+
+    // Format into a stack-local buffer. Caps at RELAY_LOG_ENTRY_MAX_LEN
+    // (default 256). Truncation is silent — the wire payload is still
+    // valid; the user just sees a shortened message.
+    char data[RELAY_LOG_ENTRY_MAX_LEN];
+    int n = vsnprintf(data, sizeof(data), fmt, args);
+    if (n < 0) {
+        data[0] = '\0';
+    }
+    // vsnprintf guarantees null-termination at sizeof(data)-1 on truncation.
+
+    const char* type_str =
+        (level == RELAY_LOG_INFO) ? "info" :
+        (level == RELAY_LOG_WARN) ? "warn" : "error";
+
+    // Console mirror — preserve the dev-time visibility users expect.
+    if (level == RELAY_LOG_INFO)       RELAY_LOGI("relay-log", "%s", data);
+    else if (level == RELAY_LOG_WARN)  RELAY_LOGW("relay-log", "%s", data);
+    else                               RELAY_LOGE("relay-log", "%s", data);
+
+    // Build subject: <org>.<env>.logs.<device>.<level>
+    char subject[RELAY_MAX_SUBJECT_LEN];
+    relay_err_t err = relay::internal::subject_log(
+        subject, sizeof(subject),
+        transport_->get_org_id(), transport_->get_env(),
+        transport_->get_device_id(), type_str);
+    if (err != RELAY_OK) return;
+
+    // Encode {type, timestamp, data} as msgpack into a stack buffer,
+    // then hand to the transport's async publisher.
+    uint8_t buf[RELAY_PUBLISH_PAYLOAD_SIZE];
+    relay::internal::MsgpackWriter w(buf, sizeof(buf));
+    w.write_map(3);
+    w.write_str("type");
+    w.write_str(type_str);
+    w.write_str("timestamp");
+    w.write_int(wallclock_ms());
+    w.write_str("data");
+    w.write_str(data);   // null-terminated by vsnprintf
+    if (w.has_error()) return;
+
+    // Fire-and-forget. publish_async returns immediately after queueing;
+    // failures (queue full, disconnected) are swallowed silently here —
+    // logs are best-effort. Backpressure is governed by the queue's
+    // drop policy (DROP_OLDEST by default) so old entries cycle out
+    // when we run hot.
+    transport_->publish_async(subject, w.data(), w.size());
+}
+
+inline void LogManager::info(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    log_va(RELAY_LOG_INFO, fmt, args);
+    va_end(args);
+}
+
+inline void LogManager::warn(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    log_va(RELAY_LOG_WARN, fmt, args);
+    va_end(args);
+}
+
+inline void LogManager::error(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    log_va(RELAY_LOG_ERROR, fmt, args);
+    va_end(args);
+}
+
+inline int64_t LogManager::wallclock_ms() const {
+#if RELAY_ENABLE_TIME
+    if (time_mgr_) return time_mgr_->now();
+#endif
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)tv.tv_usec / 1000LL;
+}
+#endif // RELAY_ENABLE_LOG
 
 // --- CommandManager ---
 #if RELAY_ENABLE_COMMAND
@@ -252,6 +342,32 @@ inline relay_err_t CommandManager::off(const char* name) {
     relay::internal::dispatch_free(slot);
     RELAY_LOGI("relay-cmd", "Stopped listening for command '%s'", name);
     return RELAY_OK;
+}
+
+inline void CommandManager::rebind_all() {
+    listeners_.for_each_active(
+        [this](const char* name, relay_data_cb_t /*cb*/, int slot) {
+            char subject[RELAY_MAX_SUBJECT_LEN];
+            relay_err_t err = relay::internal::subject_command(
+                subject, sizeof(subject),
+                transport_->get_org_id(), transport_->get_env(),
+                transport_->get_device_id(), name);
+            if (err != RELAY_OK) {
+                RELAY_LOGW("relay-cmd", "rebind: subject build failed for '%s'", name);
+                return;
+            }
+            sub_cb trampoline = relay::internal::dispatch_get_trampoline(slot);
+            if (!trampoline) {
+                RELAY_LOGW("relay-cmd", "rebind: no trampoline for slot=%d ('%s')", slot, name);
+                return;
+            }
+            int sid = transport_->subscribe(subject, trampoline);
+            if (sid < 0) {
+                RELAY_LOGE("relay-cmd", "rebind: subscribe failed for '%s'", name);
+                return;
+            }
+            RELAY_LOGI("relay-cmd", "Rebound command '%s' on %s", name, subject);
+        });
 }
 #endif
 
@@ -346,6 +462,32 @@ inline relay_err_t RpcManager::off(const char* name) {
     relay::internal::dispatch_free(slot);
     RELAY_LOGI("relay-rpc", "Stopped listening for RPC '%s'", name);
     return RELAY_OK;
+}
+
+inline void RpcManager::rebind_all() {
+    listeners_.for_each_active(
+        [this](const char* name, relay_rpc_cb_t /*cb*/, int slot) {
+            char subject[RELAY_MAX_SUBJECT_LEN];
+            relay_err_t err = relay::internal::subject_rpc(
+                subject, sizeof(subject),
+                transport_->get_org_id(), transport_->get_env(),
+                transport_->get_device_id(), name);
+            if (err != RELAY_OK) {
+                RELAY_LOGW("relay-rpc", "rebind: subject build failed for '%s'", name);
+                return;
+            }
+            sub_cb trampoline = relay::internal::dispatch_get_trampoline(slot);
+            if (!trampoline) {
+                RELAY_LOGW("relay-rpc", "rebind: no trampoline for slot=%d ('%s')", slot, name);
+                return;
+            }
+            int sid = transport_->subscribe(subject, trampoline);
+            if (sid < 0) {
+                RELAY_LOGE("relay-rpc", "rebind: subscribe failed for '%s'", name);
+                return;
+            }
+            RELAY_LOGI("relay-rpc", "Rebound RPC '%s' on %s", name, subject);
+        });
 }
 #endif
 
@@ -471,6 +613,9 @@ public:
 #if RELAY_ENABLE_CONFIG
     ConfigManager config_mgr;
 #endif
+#if RELAY_ENABLE_LOG
+    LogManager log;
+#endif
 
     RelayDevice(const relay_device_config_t& config)
         : connection(&transport_)
@@ -500,6 +645,13 @@ public:
 #if RELAY_ENABLE_CONFIG
         , config_mgr(&transport_)
 #endif
+#if RELAY_ENABLE_LOG
+        , log(&transport_
+#if RELAY_ENABLE_TIME
+            , &time
+#endif
+        )
+#endif
         , config_(config)
         , nats_(nullptr)
         , transport_()
@@ -520,6 +672,7 @@ public:
 
         s_device_ = this;
         transport_.set_reconnect_fn(static_reconnect);
+        transport_.set_on_reconnect_handler(&RelayDevice::on_reconnected_static, this);
 
         relay_err_t err = create_nats_client();
         if (err != RELAY_OK) return err;
@@ -545,14 +698,20 @@ public:
     }
 
     relay_err_t disconnect() {
+        // Logs (and telemetry/events) drain via the transport's
+        // publisher_drain inside transport_.disconnect().
         return transport_.disconnect();
     }
 
 private:
     relay_err_t create_nats_client() {
         nats_tls_config_t tls_config = {};
+#if RELAY_NATS_TLS
         tls_config.enabled = true;
         tls_config.crt_bundle_attach = (void*)esp_crt_bundle_attach;
+#else
+        tls_config.enabled = false;
+#endif
 
         nats_ = NATS::create_websocket_uri(RELAY_NATS_URL, nullptr, nullptr, &tls_config);
         if (!nats_) {
@@ -573,6 +732,8 @@ public:
 
     void process() {
         transport_.process();
+        // Logs/telemetry/events are drained by the transport's publisher
+        // task — no per-subsystem tick required.
     }
 
 private:
@@ -581,6 +742,22 @@ private:
     RelayTransport transport_;
 
     static RelayDevice* s_device_;
+
+    // Called by RelayTransport on every reconnect transition (initial
+    // reconnect detection AND polled reconnect attempts). Re-binds
+    // command/RPC listener subscriptions against the new NATS client.
+    // The dispatch slots survive across reconnects, so listener identity
+    // is stable; we just need to re-issue the NATS subscribe calls.
+    static void on_reconnected_static(void* user_data) {
+        auto* self = static_cast<RelayDevice*>(user_data);
+        if (!self) return;
+#if RELAY_ENABLE_COMMAND
+        self->command.rebind_all();
+#endif
+#if RELAY_ENABLE_RPC
+        self->rpc.rebind_all();
+#endif
+    }
 
     static relay_err_t static_reconnect() {
         if (s_device_) return s_device_->reconnect();

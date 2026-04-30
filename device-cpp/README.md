@@ -112,7 +112,7 @@ while (true) {
 device->disconnect();
 ```
 
-The SDK automatically reconnects when the connection drops. On reconnect, buffered messages are flushed.
+The SDK automatically reconnects when the connection drops. Telemetry, events, and logs published while offline are queued in an internal buffer and flushed once the connection is back. RPC and command listeners you registered before the disconnect are re-bound automatically — you do not need to call `listen()` again after a reconnect.
 
 ### Telemetry
 
@@ -227,6 +227,39 @@ device->event.send_json("location", obj);
 cJSON_Delete(obj);
 ```
 
+### Logs
+
+Structured device logging with three levels (`info`, `warn`, `error`).
+Each call is **printf-style C-variadic** — pass a `const char* fmt` and
+its arguments. Values are formatted into a per-call stack buffer (caps
+at `RELAY_LOG_ENTRY_MAX_LEN`, default 256 bytes; excess is truncated).
+
+```cpp
+device->log.info("device booted, heap=%u", (unsigned)esp_get_free_heap_size());
+device->log.info("temperature reading %.2f", 22.5);
+device->log.warn("disk usage above threshold (%d%%)", 87);
+device->log.error("parse failed code=0x%04x", err_code);
+```
+
+Each call also mirrors to ESP-IDF's logger (`ESP_LOGI` / `ESP_LOGW` /
+`ESP_LOGE` under tag `relay-log`) so you keep your normal serial-monitor
+dev experience.
+
+**Thread-safety**: safe to call from any FreeRTOS task. The mutex
+that protects the publisher queue lives inside `RelayTransport`, so
+producers across multiple tasks can call `device->log.*` concurrently
+without external synchronization. **Not safe from ISRs** — `xSemaphoreTake`
+from interrupt context is undefined behavior.
+
+**Delivery**: each entry is queued on the transport's async publisher
+(see [Async Publishing](#async-publishing) below). When offline, entries
+accumulate in the queue and drain automatically on reconnect, subject
+to backpressure (`DROP_OLDEST` by default).
+
+**Timestamp**: pulled from `TimeManager::now()` — wallclock-ms once SNTP
+syncs, milliseconds-since-boot before that. Pre-sync logs render as
+1970-relative timestamps in the App SDK.
+
 ### Time
 
 Uses ESP-IDF's built-in SNTP with `time.google.com`. System clock is set automatically on connect.
@@ -250,7 +283,7 @@ All SDK operations return `relay_err_t` error codes. No C++ exceptions.
 | Error Code | Description |
 |---|---|
 | `RELAY_OK` | Success |
-| `RELAY_ERR_BUFFERED` | Message queued offline (informational, not a failure) |
+| `RELAY_ERR_BUFFERED` | Deprecated. Kept for ABI compatibility, no longer returned by any API. |
 | `RELAY_ERR_NOT_CONNECTED` | Operation requires active connection |
 | `RELAY_ERR_TIMEOUT` | Request/reply timed out |
 | `RELAY_ERR_VALIDATION` | Invalid metric name, schema type mismatch, or bad subject token |
@@ -258,25 +291,47 @@ All SDK operations return `relay_err_t` error codes. No C++ exceptions.
 | `RELAY_ERR_CONNECT_FAILED` | NATS connection failed |
 | `RELAY_ERR_PUBLISH_FAILED` | JetStream publish failed |
 | `RELAY_ERR_SUBSCRIBE_FAILED` | Subscription creation failed |
-| `RELAY_ERR_BUFFER_FULL` | Offline buffer full (oldest message was dropped) |
+| `RELAY_ERR_BUFFER_FULL` | Publish queue full (only surfaced under `RELAY_PUBLISH_BACKPRESSURE=1`) |
 | `RELAY_ERR_INVALID_CONFIG` | Missing required config fields |
-| `RELAY_ERR_PAYLOAD_TOO_LARGE` | Message exceeds `RELAY_MAX_PAYLOAD_SIZE` |
+| `RELAY_ERR_PAYLOAD_TOO_LARGE` | Message exceeds `RELAY_PUBLISH_PAYLOAD_SIZE` |
+| `RELAY_ERR_INTERNAL` | SDK internal failure (e.g. RTOS primitive could not be allocated on connect) |
+
+## Async Publishing
+
+`telemetry.publish_*`, `event.send_*`, and `log.info/warn/error` do not publish synchronously. Each call:
+
+1. Encodes the payload (msgpack).
+2. Copies it into a fixed-size slot in a shared payload pool.
+3. Posts a reference onto a single FreeRTOS queue.
+4. Returns immediately.
+
+A dedicated background task (`relay_publisher`) drains the queue and issues JetStream publishes. While offline, the task blocks on a connection event group; entries accumulate in the queue and flush automatically once the link comes back.
+
+The shared queue is sized by `RELAY_PUBLISH_QUEUE_SIZE` (default 64 entries) with each slot up to `RELAY_PUBLISH_PAYLOAD_SIZE` bytes (default 512). When both fill, the default behavior is **drop-oldest** — the queue head is evicted to make room for the new entry, and the call returns `RELAY_OK`. Set `RELAY_PUBLISH_BACKPRESSURE=1` to switch to **drop-newest**, where new calls return `RELAY_ERR_BUFFER_FULL` when full and the existing queue is preserved.
+
+Failed publishes are retried up to `RELAY_PUBLISH_RETRY_COUNT` times (default 3) with backoff 100/500/2000 ms. On `device->disconnect()` the SDK waits up to `RELAY_PUBLISH_DRAIN_TIMEOUT_MS` (default 2000 ms) for the queue to empty before tearing down.
+
+The publisher infrastructure (queue, payload pool, task stack, sync primitives) costs roughly 44 KB of heap and is allocated once on the first successful `connect()`. It is reused across reconnects, so any backlog accumulated while offline is preserved.
+
+`publish_async` is safe to call from any FreeRTOS task. It is **not** safe to call from an ISR.
 
 ## Offline Behavior
 
-- **Telemetry & Events**: Buffered in a static ring buffer. Flushed automatically on reconnect.
-- **RPC & Commands**: Subscriptions are re-established on reconnect.
-- **Config**: Returns `RELAY_ERR_NOT_CONNECTED` when offline.
-- **Publish returns**: `RELAY_OK` if sent, `RELAY_ERR_BUFFERED` if queued offline.
+- **Telemetry, Events, and Logs**: Queued in the shared async publisher. Flushed automatically on reconnect.
+- **RPC & Commands**: Listener identity (slot, callback, name) survives reconnects; the SDK re-issues NATS subscriptions for you.
+- **Config**: Returns `RELAY_ERR_NOT_CONNECTED` when offline (uses request/reply, not the async path).
+- **Publish returns**: `RELAY_OK` once enqueued — whether the wire is up or down.
 
 ## Compile-Time Configuration
 
 Override any default before including `relay/device.h`:
 
 ```cpp
-#define RELAY_LOG_LEVEL 0              // 0=NONE, 1=ERROR, 2=WARN, 3=INFO (default), 4=DEBUG
-#define RELAY_OFFLINE_BUFFER_SIZE 20   // Max buffered messages (default 10)
-#define RELAY_MAX_PAYLOAD_SIZE 1024    // Max message payload bytes (default 512)
+#define RELAY_LOG_LEVEL 0                 // 0=NONE, 1=ERROR, 2=WARN, 3=INFO (default), 4=DEBUG
+#define RELAY_PUBLISH_QUEUE_SIZE 128      // Max queued publishes (default 64)
+#define RELAY_PUBLISH_PAYLOAD_SIZE 1024   // Max bytes per queued payload (default 512)
+#define RELAY_PUBLISH_BACKPRESSURE 1      // 0=drop oldest (default), 1=drop newest
+#define RELAY_PUBLISH_RETRY_COUNT 5       // Per-publish retry attempts (default 3)
 #define RELAY_RECONNECT_INTERVAL_MS 5000  // Reconnect attempt interval (default 3000)
 ```
 
@@ -299,7 +354,7 @@ idf.py set-target esp32
 idf.py build && idf.py -p /dev/tty.usbserial-110 flash monitor
 ```
 
-The test suite uses ESP-IDF's Unity framework and runs on-device. It covers all internal utilities (subject builder, offline buffer, listener registry, msgpack encoder/decoder, JWT parser, callback dispatch) and integration tests against the live server.
+The test suite uses ESP-IDF's Unity framework and runs on-device. It covers all internal utilities (subject builder, payload pool, listener registry, msgpack encoder/decoder, JWT parser, callback dispatch) and integration tests against the live server.
 
 ## License
 
