@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <atomic>
 #include "relay/types.h"
 
 #ifndef RELAY_LOG_ENTRY_MAX_LEN
@@ -66,6 +67,12 @@ private:
 #if RELAY_ENABLE_TIME
     TimeManager* time_mgr_;
 #endif
+
+    // Monotonic ms timestamp — wallclock_ms() returns ms-resolution, so
+    // back-to-back logs in the same ms would collide on the Influx row key
+    // and overwrite each other. Force strictly increasing timestamps. Atomic
+    // because info()/warn()/error() are safe to call from any FreeRTOS task.
+    mutable std::atomic<int64_t> last_timestamp_{0};
 };
 
 #endif // RELAY_LOG_H
