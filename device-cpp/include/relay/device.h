@@ -248,6 +248,17 @@ inline void LogManager::log_va(relay_log_level_t level, const char* fmt, va_list
         transport_->get_device_id(), type_str);
     if (err != RELAY_OK) return;
 
+    // Compute a strictly-monotonic ms timestamp via CAS. Influx upserts on
+    // (measurement, tag-set, _field, _time); without this, two logs that
+    // land in the same ms collide and one overwrites the other.
+    int64_t now = wallclock_ms();
+    int64_t prev = last_timestamp_.load(std::memory_order_relaxed);
+    int64_t ts;
+    do {
+        ts = (now > prev) ? now : prev + 1;
+    } while (!last_timestamp_.compare_exchange_weak(
+        prev, ts, std::memory_order_relaxed));
+
     // Encode {type, timestamp, data} as msgpack into a stack buffer,
     // then hand to the transport's async publisher.
     uint8_t buf[RELAY_PUBLISH_PAYLOAD_SIZE];
@@ -256,7 +267,7 @@ inline void LogManager::log_va(relay_log_level_t level, const char* fmt, va_list
     w.write_str("type");
     w.write_str(type_str);
     w.write_str("timestamp");
-    w.write_int(wallclock_ms());
+    w.write_int(ts);
     w.write_str("data");
     w.write_str(data);   // null-terminated by vsnprintf
     if (w.has_error()) return;
