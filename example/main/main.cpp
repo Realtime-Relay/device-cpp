@@ -14,6 +14,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+
 #include "relay/device.h"
 #include "cJSON.h"
 
@@ -25,12 +26,12 @@ static const char* TAG = "relay-example";
 // Configuration
 // ============================================================================
 
-#define WIFI_SSID      "<>"
-#define WIFI_PASS      "<>"
+#define WIFI_SSID      "Starlink Enhanced"
+#define WIFI_PASS      "preetham.1964"
 
 static const relay_device_config_t device_config = {
-    .api_key   = "<>",
-    .secret    = "<>",
+    .api_key   = "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJhdWQiOiJOQVRTIiwibmFtZSI6IjY5ZjMwMGEyM2U5NzhhYTZjYjVhZTg5NSIsInN1YiI6IlVCMlpNNVJGTlZMNU8yVDdRMlNXM0ZEU1ZLR1lDVkZLS0tGU0pNWk5HU1pQR1BZTFMzR0xNVjZEIiwibmF0cyI6eyJkYXRhIjotMSwicGF5bG9hZCI6LTEsInN1YnMiOi0xLCJwdWIiOnsiZGVueSI6WyI-Il19LCJzdWIiOnsiZGVueSI6WyI-Il19LCJvcmdfZGF0YSI6eyJvcmdfaWQiOiI2OWYyZmRlOTE1OGI2NWUxOTNlOTM4MmQiLCJ2YWxpZGl0eV9rZXkiOiIxZDAzZDJmMy0xZTA1LTQ3OTAtOGY5Zi01MmVmZDliZGJjMTIiLCJyb2xlIjoiREVWSUNFIiwiYXBpX2tleV9pZCI6IjY5ZjMwMGEyM2U5NzhhYTZjYjVhZTg5NSIsImVudiI6InByb2R1Y3Rpb24iLCJpZGVudCI6ImN1cnJlbnQtc2Vuc29yIn0sImlzc3Vlcl9hY2NvdW50IjoiQURFRUxRTTJQU0VTQ0xRM1dUNVRJWlAyNEFURUlJWTJTTlo0QkhMSjY1UU5DR0pMM1pKTlFRVUwiLCJ0eXBlIjoidXNlciIsInZlcnNpb24iOjJ9LCJpc3MiOiJBREVFTFFNMlBTRVNDTFEzV1Q1VElaUDI0QVRFSUlZMlNOWjRCSExKNjVRTkNHSkwzWkpOUVFVTCIsImlhdCI6MTc3NzUzMzA5MSwianRpIjoiV2NVOG9zckRBRTkyYzhIS1NkYVZRcTdVRU0zWmxsR3lTdWR0TU9hSm0rMW94YW1YKzd2Y0NCaDJzbDQyMk1JbEY5VUNmNmJubXgxNk1wQ3U2TnFpYUE9PSJ9.vqcWI_ojYcNhb35xujtpgyv7L9wBxplxMtL8fLXcbbhyiye5DSoWqbbu0eUOwocy_2t0enOzlQfI6U_lOrmaAQ",
+    .secret    = "SUAL4O33TYNIY47ONSO32POZKES5JKXJC2PXKYZMB6C3V2YWHV4EMUHGQQ",
     .mode      = RELAY_MODE_PRODUCTION
 };
 
@@ -186,16 +187,36 @@ static void device_task(void* params) {
         device->process();
 
 #if RELAY_ENABLE_TELEMETRY
-        // Publish telemetry every 10 seconds
-        if (counter % 1000 == 0) {
-            float temp = 20.0f + (float)(esp_random() % 100) / 10.0f;
-            relay_err_t err = device->telemetry.publish_number("temperature", temp);
-            if (err == RELAY_OK)
-                ESP_LOGI(TAG, "Telemetry sent: temperature=%.1f", temp);
-            else if (err == RELAY_ERR_BUFFERED)
-                ESP_LOGW(TAG, "Telemetry buffered (offline): temperature=%.1f", temp);
-            else
-                ESP_LOGE(TAG, "Telemetry failed: %d", err);
+        // Publish electrical telemetry every 10 seconds. publish_number is
+        // async — it queues onto the transport's publisher task and returns
+        // immediately. Offline messages stay in the queue and drain on
+        // reconnect (subject to RELAY_PUBLISH_QUEUE_SIZE backpressure).
+        //
+        // Each metric publishes independently, so a partial failure (e.g.
+        // queue full mid-batch) shows up per-metric instead of dropping
+        // the whole sample window.
+        if (counter % 100 == 0) {
+            // Simulated readings — replace with actual sensor reads.
+            float volt    = 220.0f + (float)(esp_random() % 100) / 10.0f;   // 220.0–229.9 V
+            float current = 5.0f   + (float)(esp_random() % 200) / 100.0f;  // 5.00–6.99 A
+            float power   = volt * current;                                 // VA approx
+
+            struct {
+                const char* name;
+                float       value;
+            } metrics[] = {
+                { "volt",    volt    },
+                { "current", current },
+                { "power",   power   },
+            };
+
+            for (size_t i = 0; i < sizeof(metrics) / sizeof(metrics[0]); i++) {
+                relay_err_t err = device->telemetry.publish_number(metrics[i].name, metrics[i].value);
+                if (err == RELAY_OK)
+                    ESP_LOGI(TAG, "Telemetry queued: %s=%.2f", metrics[i].name, metrics[i].value);
+                else
+                    ESP_LOGE(TAG, "Telemetry queue failed (%s): %d", metrics[i].name, err);
+            }
         }
 #endif
 
@@ -212,6 +233,28 @@ static void device_task(void* params) {
 //             cJSON_Delete(obj);
 //         }
 // #endif
+
+#if RELAY_ENABLE_LOG
+        // Periodic mixed-level logs — flushes every 5s or 15 entries.
+        if (counter % 200 == 0) {
+            device->log.info("heartbeat tick=%d heap=%u",
+                             counter, (unsigned)esp_get_free_heap_size());
+        }
+        if (counter % 700 == 0 && counter > 0) {
+            device->log.warn("disk usage above threshold (%d%%)",
+                             80 + (int)(esp_random() % 20));
+        }
+        if (counter % 1500 == 0 && counter > 0) {
+            device->log.error("simulated fault code=0x%04x",
+                              (unsigned)(esp_random() & 0xFFFF));
+        }
+        // Burst test: trip the size-15 threshold.
+        if (counter == 3000) {
+            for (int i = 0; i < 18; i++) {
+                device->log.info("burst entry %d", i);
+            }
+        }
+#endif
 
         counter++;
         vTaskDelay(pdMS_TO_TICKS(10));

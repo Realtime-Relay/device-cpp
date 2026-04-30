@@ -2,7 +2,8 @@
 #define TEST_ALL_H
 
 #include "test_subject_builder.h"
-#include "test_offline_buffer.h"
+#include "test_log_subject.h"
+#include "test_payload_pool.h"
 #include "test_listener_registry.h"
 #include "test_jwt_parser.h"
 
@@ -17,8 +18,11 @@ static void run_all_tests() {
     ESP_LOGI("test", "== Subject Builder ==");
     test_subject_builder();
 
-    ESP_LOGI("test", "\n== Offline Buffer ==");
-    test_offline_buffer();
+    ESP_LOGI("test", "\n== Subject Builder (log) ==");
+    test_log_subject();
+
+    ESP_LOGI("test", "\n== Payload Pool ==");
+    test_payload_pool();
 
     ESP_LOGI("test", "\n== Listener Registry ==");
     test_listener_registry();

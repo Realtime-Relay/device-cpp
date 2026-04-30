@@ -48,6 +48,18 @@ static inline relay_err_t subject_event(char* out, size_t cap,
     return (n > 0 && (size_t)n < cap) ? RELAY_OK : RELAY_ERR_VALIDATION;
 }
 
+static inline relay_err_t subject_log(char* out, size_t cap,
+    const char* org_id, const char* env, const char* device_id, const char* type) {
+    if (!type) return RELAY_ERR_VALIDATION;
+    if (strcmp(type, "info") != 0 &&
+        strcmp(type, "warn") != 0 &&
+        strcmp(type, "error") != 0) {
+        return RELAY_ERR_VALIDATION;
+    }
+    int n = snprintf(out, cap, "%s.%s.logs.%s.%s", org_id, env, device_id, type);
+    return (n > 0 && (size_t)n < cap) ? RELAY_OK : RELAY_ERR_VALIDATION;
+}
+
 static inline relay_err_t subject_config_get(char* out, size_t cap, const char* org_id) {
     int n = snprintf(out, cap, "api.iot.devices.%s.sdk.config.get", org_id);
     return (n > 0 && (size_t)n < cap) ? RELAY_OK : RELAY_ERR_VALIDATION;

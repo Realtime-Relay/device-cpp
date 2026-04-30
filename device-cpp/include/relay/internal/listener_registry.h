@@ -70,6 +70,19 @@ public:
         return n;
     }
 
+    // Iterate active entries in registration order. `fn` receives
+    // (name, callback, subscription_id). Used by managers to rebind
+    // NATS subscriptions after reconnect. Templated so callers can
+    // pass lambdas with captures without function-pointer plumbing.
+    template<typename Fn>
+    void for_each_active(Fn fn) const {
+        for (size_t i = 0; i < count_; i++) {
+            if (entries_[i].active) {
+                fn(entries_[i].name, entries_[i].callback, entries_[i].subscription_id);
+            }
+        }
+    }
+
 private:
     struct Entry {
         char name[RELAY_MAX_FIELD_NAME_LEN];

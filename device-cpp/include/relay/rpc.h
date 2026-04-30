@@ -17,6 +17,9 @@ public:
     relay_err_t listen(const char* name, relay_rpc_cb_t callback);
     relay_err_t off(const char* name);
 
+    // See CommandManager::rebind_all — same purpose, RPC subjects.
+    void rebind_all();
+
 private:
     RelayTransport* transport_;
     relay::internal::ListenerRegistry<relay_rpc_cb_t, RELAY_MAX_RPC_LISTENERS> listeners_;
