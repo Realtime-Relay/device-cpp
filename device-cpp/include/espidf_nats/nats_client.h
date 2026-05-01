@@ -11,20 +11,23 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <cJSON.h>
 #include <esp_log.h>
 #include <esp_tls.h>
+#include <mbedtls/build_info.h>
 #include <mbedtls/ssl.h>
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+#include <mbedtls/entropy.h>
+#include <mbedtls/ctr_drbg.h>
+#endif
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
-#include <psa/crypto.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include "config.h"
 #include "util.h"
 #include "types.h"
-#include "auth.h"
-#include "nkey.h"
 #include "subscription.h"
 #include "transport.h"
 #include "tcp_transport.h"
@@ -42,6 +45,11 @@
 #ifdef CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE
 #include "ws_transport.h"
 #endif
+
+// Logging tag scoped to this translation unit (avoids global 'tag' collision)
+namespace {
+    constexpr const char* tag = NATSUtil::log_tag;
+}
 
 typedef void (*event_cb)();
 typedef void (*connect_cb)(bool success);
@@ -63,14 +71,20 @@ class NATS {
         NatsTransport* transport;
         bool owns_transport;  // true if NATS owns the transport (delete in destructor)
 
-        // Legacy members kept for backward compatibility (used when transport is NULL)
+        // Legacy TCP/TLS members (used when transport is NULL)
+        // TODO(#6): Remove legacy socket path; always use NatsTransport abstraction.
+        //           This will eliminate ~1500 lines of duplicated TCP/TLS/STARTTLS code
+        //           that already exists in tcp_transport.h
         int sockfd;
         esp_tls_t* tls;
         // mbedtls contexts for STARTTLS upgrade
         mbedtls_ssl_context* mbedtls_ssl;
         mbedtls_ssl_config* mbedtls_conf;
         mbedtls_x509_crt* mbedtls_cacert;
-        bool psa_crypto_initialized;
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+        mbedtls_entropy_context* mbedtls_entropy;
+        mbedtls_ctr_drbg_context* mbedtls_ctr_drbg;
+#endif
         bool using_mbedtls_directly;  // true when using mbedtls directly (STARTTLS)
         nats_tls_config_t tls_config;
         NATSUtil::Array<nats_server_t> servers;
@@ -78,7 +92,7 @@ class NATS {
         const char* user;
         const char* pass;
         nats_auth_config_t auth_config;
-        char server_nonce[NATS_NONCE_MAX_LEN];
+        char server_nonce[256];        // Server nonce from INFO for NKey signing
 
         NATSUtil::Array<Sub*> subs;
         NATSUtil::Queue<size_t> free_sids;
@@ -93,6 +107,7 @@ class NATS {
 
         ConnectState connect_state;
         connect_cb async_connect_cb;
+        int log_tick_count;
 
         nats_connection_metrics_t metrics;
         nats_error_code_t last_error_code;
@@ -101,16 +116,11 @@ class NATS {
         SemaphoreHandle_t mutex;          // Protects data structures (subs, pending_messages)
         SemaphoreHandle_t io_mutex;       // Protects TLS/socket I/O operations
         SemaphoreHandle_t state_mutex;    // Protects outstanding_pings and reconnect_attempts
+        SemaphoreHandle_t recv_mutex;     // Protects recv() from concurrent access
 
     public:
         bool connected;
         int max_outstanding_pings;
-
-        // Check if the underlying transport is connected
-        bool is_transport_connected() const {
-            if (transport != NULL) return transport->is_connected();
-            return connected;
-        }
         int max_reconnect_attempts;
         bool exponential_backoff_enabled;
         bool message_buffering_enabled;
@@ -119,26 +129,6 @@ class NATS {
         event_cb on_connect;
         event_cb on_disconnect;
         event_cb on_error;
-
-        /**
-         * Set authentication configuration.
-         *
-         * Call this before connect() to configure JWT+NKey, token, or user/pass auth.
-         * If user/pass were provided in the constructor, this overrides them.
-         *
-         * @param cfg Authentication configuration (pointer contents are copied,
-         *            but string pointers within must remain valid for client lifetime)
-         */
-        void set_auth(const nats_auth_config_t* cfg) {
-            if (cfg != NULL) {
-                auth_config = *cfg;
-                // Update legacy user/pass for backward compatibility
-                if (cfg->type == NATS_AUTH_USER_PASS) {
-                    user = cfg->user_pass.user;
-                    pass = cfg->user_pass.pass;
-                }
-            }
-        }
 
     public:
         /**
@@ -169,7 +159,10 @@ class NATS {
             mbedtls_ssl(NULL),
             mbedtls_conf(NULL),
             mbedtls_cacert(NULL),
-            psa_crypto_initialized(false),
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+            mbedtls_entropy(NULL),
+            mbedtls_ctr_drbg(NULL),
+#endif
             using_mbedtls_directly(false),
             current_server_idx(0),
             user(user),
@@ -181,6 +174,8 @@ class NATS {
             last_reconnect_attempt(0),
             connect_state(DISCONNECTED),
             async_connect_cb(NULL),
+            log_tick_count(0),
+            last_error_code(NATS_ERR_NONE),
             connected(false),
             max_outstanding_pings(3),
             max_reconnect_attempts(-1),
@@ -207,14 +202,6 @@ class NATS {
                     last_error_code = NATS_ERR_INVALID_ARG;
                     this->pass = NULL;  // Reject invalid password
                 }
-                // Initialize auth config from user/pass for backward compatibility
-                memset(&auth_config, 0, sizeof(auth_config));
-                memset(server_nonce, 0, sizeof(server_nonce));
-                if (user != NULL && pass != NULL) {
-                    auth_config.type = NATS_AUTH_USER_PASS;
-                    auth_config.user_pass.user = user;
-                    auth_config.user_pass.pass = pass;
-                }
                 nats_server_t server = {hostname, port, NATS_TRANSPORT_TCP, NULL};
                 servers.push_back(server);
                 if (tls_cfg != NULL) {
@@ -222,6 +209,8 @@ class NATS {
                 } else {
                     memset(&tls_config, 0, sizeof(nats_tls_config_t));
                 }
+                memset(&auth_config, 0, sizeof(nats_auth_config_t));
+                memset(server_nonce, 0, sizeof(server_nonce));
                 memset(&metrics, 0, sizeof(nats_connection_metrics_t));
                 last_error_code = (last_error_code == NATS_ERR_INVALID_ARG) ? NATS_ERR_INVALID_ARG : NATS_ERR_NONE;
                 draining = false;
@@ -229,13 +218,15 @@ class NATS {
                 mutex = xSemaphoreCreateRecursiveMutex();
                 io_mutex = xSemaphoreCreateRecursiveMutex();
                 state_mutex = xSemaphoreCreateRecursiveMutex();
-                if (mutex == NULL || io_mutex == NULL || state_mutex == NULL) {
+                recv_mutex = xSemaphoreCreateRecursiveMutex();
+                if (mutex == NULL || io_mutex == NULL || state_mutex == NULL || recv_mutex == NULL) {
                     ESP_LOGE(tag, "Failed to create mutex - out of memory");
                     last_error_code = NATS_ERR_OUT_OF_MEMORY;
                     if (mutex != NULL) vSemaphoreDelete(mutex);
                     if (io_mutex != NULL) vSemaphoreDelete(io_mutex);
                     if (state_mutex != NULL) vSemaphoreDelete(state_mutex);
-                    mutex = io_mutex = state_mutex = NULL;
+                    if (recv_mutex != NULL) vSemaphoreDelete(recv_mutex);
+                    mutex = io_mutex = state_mutex = recv_mutex = NULL;
                 } else {
                     // Validate TLS configuration if provided
                     if (!validate_tls_config()) {
@@ -272,7 +263,10 @@ class NATS {
             mbedtls_ssl(NULL),
             mbedtls_conf(NULL),
             mbedtls_cacert(NULL),
-            psa_crypto_initialized(false),
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+            mbedtls_entropy(NULL),
+            mbedtls_ctr_drbg(NULL),
+#endif
             using_mbedtls_directly(false),
             current_server_idx(0),
             user(user),
@@ -284,6 +278,8 @@ class NATS {
             last_reconnect_attempt(0),
             connect_state(DISCONNECTED),
             async_connect_cb(NULL),
+            log_tick_count(0),
+            last_error_code(NATS_ERR_NONE),
             connected(false),
             max_outstanding_pings(3),
             max_reconnect_attempts(-1),
@@ -327,14 +323,6 @@ class NATS {
                     last_error_code = NATS_ERR_INVALID_ARG;
                     this->pass = NULL;  // Reject invalid password
                 }
-                // Initialize auth config from user/pass for backward compatibility
-                memset(&auth_config, 0, sizeof(auth_config));
-                memset(server_nonce, 0, sizeof(server_nonce));
-                if (this->user != NULL && this->pass != NULL) {
-                    auth_config.type = NATS_AUTH_USER_PASS;
-                    auth_config.user_pass.user = this->user;
-                    auth_config.user_pass.pass = this->pass;
-                }
                 // Randomize initial server selection for load distribution
                 if (server_count > 1) {
                     current_server_idx = NATSUtil::random(server_count);
@@ -344,6 +332,8 @@ class NATS {
                 } else {
                     memset(&tls_config, 0, sizeof(nats_tls_config_t));
                 }
+                memset(&auth_config, 0, sizeof(nats_auth_config_t));
+                memset(server_nonce, 0, sizeof(server_nonce));
                 memset(&metrics, 0, sizeof(nats_connection_metrics_t));
                 last_error_code = NATS_ERR_NONE;
                 draining = false;
@@ -351,13 +341,15 @@ class NATS {
                 mutex = xSemaphoreCreateRecursiveMutex();
                 io_mutex = xSemaphoreCreateRecursiveMutex();
                 state_mutex = xSemaphoreCreateRecursiveMutex();
-                if (mutex == NULL || io_mutex == NULL || state_mutex == NULL) {
+                recv_mutex = xSemaphoreCreateRecursiveMutex();
+                if (mutex == NULL || io_mutex == NULL || state_mutex == NULL || recv_mutex == NULL) {
                     ESP_LOGE(tag, "Failed to create mutex - out of memory");
                     last_error_code = NATS_ERR_OUT_OF_MEMORY;
                     if (mutex != NULL) vSemaphoreDelete(mutex);
                     if (io_mutex != NULL) vSemaphoreDelete(io_mutex);
                     if (state_mutex != NULL) vSemaphoreDelete(state_mutex);
-                    mutex = io_mutex = state_mutex = NULL;
+                    if (recv_mutex != NULL) vSemaphoreDelete(recv_mutex);
+                    mutex = io_mutex = state_mutex = recv_mutex = NULL;
                 } else {
                     // Validate TLS configuration if provided
                     if (!validate_tls_config()) {
@@ -412,6 +404,10 @@ class NATS {
                 if (state_mutex != NULL) {
                     vSemaphoreDelete(state_mutex);
                     state_mutex = NULL;
+                }
+                if (recv_mutex != NULL) {
+                    vSemaphoreDelete(recv_mutex);
+                    recv_mutex = NULL;
                 }
             }
         }
@@ -561,16 +557,19 @@ class NATS {
                 tls_to_use = &tls_config_local;
             }
 
-            // strdup hostname and path since create_websocket stores the pointers
-            // and our local stack arrays would be dangling after return
-            char* hostname_dup = strdup(hostname);
-            char* path_dup = strdup(path);
-            if (hostname_dup == NULL || path_dup == NULL) {
-                free(hostname_dup);
-                free(path_dup);
+            // create_websocket() stores hostname/ws_path by pointer into
+            // nats_server_t; the local stack buffers above would dangle once
+            // we return. strdup so the parsed strings live for the client's
+            // lifetime. (Leaks one-per-client; acceptable since clients
+            // typically live for the program lifetime on embedded devices.)
+            char* owned_host = strdup(hostname);
+            char* owned_path = strdup(path);
+            if (owned_host == NULL || owned_path == NULL) {
+                free(owned_host);
+                free(owned_path);
                 return NULL;
             }
-            return create_websocket(hostname_dup, port, user, pass, tls_to_use, path_dup);
+            return create_websocket(owned_host, port, user, pass, tls_to_use, owned_path);
         }
 
         /**
@@ -631,6 +630,28 @@ class NATS {
             return nats;
         }
 #endif // CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE
+
+        /**
+         * Set authentication configuration
+         *
+         * @param config Authentication configuration
+         *
+         * @note For NKey auth, you must provide a sign_fn callback that performs
+         *       ed25519 signing. ESP-IDF's mbedtls may support this via
+         *       mbedtls_pk_sign() with MBEDTLS_PK_EDDSA type (ESP-IDF v5.1+).
+         *
+         * @note For .creds file auth, parse the file first with
+         *       NATSUtil::parse_creds_file() and pass the resulting config here.
+         */
+        void set_auth(const nats_auth_config_t* config) {
+            if (config != NULL) {
+                auth_config = *config;
+                // Set legacy user/pass if using that method
+                if (config->method == NATS_AUTH_USER_PASS) {
+                    // user and pass are already set via constructor
+                }
+            }
+        }
 
         /**
          * Set a custom transport (advanced usage)
@@ -701,7 +722,12 @@ class NATS {
 
             // Use transport if available
             if (transport != NULL && transport->is_connected()) {
+                // io_mutex must serialize writes on the transport path too,
+                // otherwise concurrent send()/send_binary() from other tasks
+                // can interleave bytes mid-PUB and corrupt the protocol stream.
+                if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
                 int ret = transport->send_data(data, len);
+                if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                 if (ret < 0 || (size_t)ret != len) {
                     ESP_LOGE(tag, "Transport send_data failed");
                     last_error_code = transport->get_last_error();
@@ -719,19 +745,44 @@ class NATS {
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
 
             if (using_mbedtls_directly && mbedtls_ssl != NULL) {
-                // Use mbedtls directly (STARTTLS mode)
-                ret = mbedtls_ssl_write(mbedtls_ssl, (const unsigned char*)data, len);
-                if (ret < 0 || (size_t)ret != len) {
-                    ESP_LOGE(tag, "mbedtls write failed: %d", (int)ret);
-                    last_error_code = NATS_ERR_SOCKET_FAILED;
-                    success = false;
+                // Use mbedtls directly (STARTTLS mode).
+                // Per mbedtls docs, ssl_write may return short or WANT_READ/WANT_WRITE
+                // (esp. under TLS 1.3 when post-handshake messages must be processed).
+                // Loop until all bytes are sent or a fatal error occurs.
+                size_t total_sent = 0;
+                ret = 0;
+                while (total_sent < len) {
+                    ret = mbedtls_ssl_write(mbedtls_ssl,
+                                            (const unsigned char*)data + total_sent,
+                                            len - total_sent);
+                    if (NATS_TLS_IS_RETRYABLE(ret)) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        continue;
+                    }
+                    if (ret < 0) {
+                        ESP_LOGE(tag, "mbedtls write failed: %d", (int)ret);
+                        last_error_code = NATS_ERR_SOCKET_FAILED;
+                        success = false;
+                        break;
+                    }
+                    total_sent += (size_t)ret;
                 }
             } else if (tls_config.enabled && tls != NULL) {
-                ret = esp_tls_conn_write(tls, data, len);
-                if (ret < 0 || (size_t)ret != len) {
-                    ESP_LOGE(tag, "TLS write failed: %d", (int)ret);
-                    last_error_code = NATS_ERR_SOCKET_FAILED;
-                    success = false;
+                size_t total_sent = 0;
+                ret = 0;
+                while (total_sent < len) {
+                    ret = esp_tls_conn_write(tls, (const char*)data + total_sent, len - total_sent);
+                    if (NATS_TLS_IS_RETRYABLE(ret)) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        continue;
+                    }
+                    if (ret < 0) {
+                        ESP_LOGE(tag, "TLS write failed: %d", (int)ret);
+                        last_error_code = NATS_ERR_SOCKET_FAILED;
+                        success = false;
+                        break;
+                    }
+                    total_sent += (size_t)ret;
                 }
             } else {
                 if (sockfd < 0) {
@@ -754,13 +805,17 @@ class NATS {
             return success;
         }
 
+        // TODO(#6): Remove legacy socket send path - use transport->send_line()
         void send(const char* msg) {
             if (msg == NULL) return;
             size_t len = strlen(msg);
 
             // Use transport if available
             if (transport != NULL && transport->is_connected()) {
+                // Serialize transport writes — see send_raw for rationale.
+                if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
                 int ret = transport->send_line(msg);
+                if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                 if (ret < 0) {
                     ESP_LOGE(tag, "Transport send_line failed");
                     last_error_code = transport->get_last_error();
@@ -778,15 +833,43 @@ class NATS {
             // Protect TLS/socket I/O operations with io_mutex
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
 
+            // mbedtls/esp-tls writes may return short or WANT_READ/WANT_WRITE
+            // (esp. under TLS 1.3). Loop until all bytes flushed.
+            auto write_all_mbedtls = [this](const unsigned char* p, size_t n) -> int {
+                size_t sent = 0;
+                while (sent < n) {
+                    int r = mbedtls_ssl_write(mbedtls_ssl, p + sent, n - sent);
+                    if (NATS_TLS_IS_RETRYABLE(r)) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        continue;
+                    }
+                    if (r < 0) return r;
+                    sent += (size_t)r;
+                }
+                return (int)sent;
+            };
+            auto write_all_esp_tls = [this](const char* p, size_t n) -> int {
+                size_t sent = 0;
+                while (sent < n) {
+                    int r = esp_tls_conn_write(tls, p + sent, n - sent);
+                    if (NATS_TLS_IS_RETRYABLE(r)) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        continue;
+                    }
+                    if (r < 0) return r;
+                    sent += (size_t)r;
+                }
+                return (int)sent;
+            };
+
             if (using_mbedtls_directly && mbedtls_ssl != NULL) {
-                // Use mbedtls directly (STARTTLS mode)
-                ret = mbedtls_ssl_write(mbedtls_ssl, (const unsigned char*)msg, len);
-                if (ret < 0 || (size_t)ret != len) {
+                ret = write_all_mbedtls((const unsigned char*)msg, len);
+                if (ret < 0) {
                     ESP_LOGE(tag, "mbedtls write failed: %d", (int)ret);
                     last_error_code = NATS_ERR_SOCKET_FAILED;
                     need_disconnect = true;
                 } else {
-                    ret = mbedtls_ssl_write(mbedtls_ssl, (const unsigned char*)NATS_CR_LF, strlen(NATS_CR_LF));
+                    ret = write_all_mbedtls((const unsigned char*)NATS_CR_LF, strlen(NATS_CR_LF));
                     if (ret < 0) {
                         ESP_LOGE(tag, "mbedtls write CRLF failed: %d", (int)ret);
                         last_error_code = NATS_ERR_SOCKET_FAILED;
@@ -794,17 +877,17 @@ class NATS {
                     }
                 }
             } else if (tls_config.enabled && tls != NULL) {
-                ret = esp_tls_conn_write(tls, msg, len);
-                if (ret < 0 || (size_t)ret != len) {
+                ret = write_all_esp_tls(msg, len);
+                if (ret < 0) {
                     ESP_LOGE(tag, "TLS write failed: %d", (int)ret);
                     last_error_code = NATS_ERR_SOCKET_FAILED;
-                    need_disconnect = true;  // Set flag instead of calling disconnect()
+                    need_disconnect = true;
                 } else {
-                    ret = esp_tls_conn_write(tls, NATS_CR_LF, strlen(NATS_CR_LF));
+                    ret = write_all_esp_tls(NATS_CR_LF, strlen(NATS_CR_LF));
                     if (ret < 0) {
                         ESP_LOGE(tag, "TLS write CRLF failed: %d", (int)ret);
                         last_error_code = NATS_ERR_SOCKET_FAILED;
-                        need_disconnect = true;  // Set flag instead of calling disconnect()
+                        need_disconnect = true;
                     }
                 }
             } else {
@@ -839,19 +922,47 @@ class NATS {
             metrics.bytes_sent += len + strlen(NATS_CR_LF);
         }
 
-        // Binary-safe send - sends data with explicit length (no strlen)
+        // TODO(#6): Remove legacy socket send_binary path
         void send_binary(const uint8_t* data, size_t len) {
             if (data == NULL || len == 0) return;
             ssize_t ret;
             bool need_disconnect = false;
 
+            // Route binary payloads through the transport when one is
+            // attached (e.g. WebSocket). Without this branch, the legacy
+            // socket paths below silently drop the payload because
+            // sockfd < 0 in transport mode, leaving the server expecting
+            // N bytes that never arrive.
+            if (transport != NULL && transport->is_connected()) {
+                if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
+                int tret = transport->send_data((const char*)data, len);
+                bool ok = (tret >= 0 && (size_t)tret == len);
+                if (ok) {
+                    tret = transport->send_data(NATS_CR_LF, 2);
+                    ok = (tret == 2);
+                }
+                if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
+                if (!ok) {
+                    ESP_LOGE(tag, "Transport send_binary failed");
+                    last_error_code = transport->get_last_error();
+                    disconnect();
+                    return;
+                }
+                metrics.bytes_sent += len + 2;
+                return;
+            }
+
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
 
             if (using_mbedtls_directly && mbedtls_ssl != NULL) {
-                // Use mbedtls directly (STARTTLS mode)
+                // Use mbedtls directly (STARTTLS mode); handle WANT_READ/WANT_WRITE
                 size_t total_sent = 0;
                 while (total_sent < len) {
                     ret = mbedtls_ssl_write(mbedtls_ssl, data + total_sent, len - total_sent);
+                    if (NATS_TLS_IS_RETRYABLE(ret)) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        continue;
+                    }
                     if (ret <= 0) {
                         ESP_LOGE(tag, "mbedtls write failed: %d", (int)ret);
                         last_error_code = NATS_ERR_SOCKET_FAILED;
@@ -861,7 +972,14 @@ class NATS {
                     total_sent += ret;
                 }
                 if (!need_disconnect) {
-                    ret = mbedtls_ssl_write(mbedtls_ssl, (const unsigned char*)NATS_CR_LF, 2);
+                    do {
+                        ret = mbedtls_ssl_write(mbedtls_ssl, (const unsigned char*)NATS_CR_LF, 2);
+                        if (NATS_TLS_IS_RETRYABLE(ret)) {
+                            vTaskDelay(pdMS_TO_TICKS(10));
+                            continue;
+                        }
+                        break;
+                    } while (true);
                     if (ret < 0) {
                         ESP_LOGE(tag, "mbedtls write CRLF failed: %d", (int)ret);
                         last_error_code = NATS_ERR_SOCKET_FAILED;
@@ -872,6 +990,10 @@ class NATS {
                 size_t total_sent = 0;
                 while (total_sent < len) {
                     ret = esp_tls_conn_write(tls, data + total_sent, len - total_sent);
+                    if (NATS_TLS_IS_RETRYABLE(ret)) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        continue;
+                    }
                     if (ret <= 0) {
                         ESP_LOGE(tag, "TLS write failed: %d", (int)ret);
                         last_error_code = NATS_ERR_SOCKET_FAILED;
@@ -881,7 +1003,14 @@ class NATS {
                     total_sent += ret;
                 }
                 if (!need_disconnect) {
-                    ret = esp_tls_conn_write(tls, NATS_CR_LF, 2);
+                    do {
+                        ret = esp_tls_conn_write(tls, NATS_CR_LF, 2);
+                        if (NATS_TLS_IS_RETRYABLE(ret)) {
+                            vTaskDelay(pdMS_TO_TICKS(10));
+                            continue;
+                        }
+                        break;
+                    } while (true);
                     if (ret < 0) {
                         ESP_LOGE(tag, "TLS write CRLF failed: %d", (int)ret);
                         last_error_code = NATS_ERR_SOCKET_FAILED;
@@ -948,14 +1077,6 @@ class NATS {
             int ret = vasprintf(&buf, fmt, args);
             va_end(args);
             if (ret >= 0) {
-                // Log all NATS protocol commands (PUB, SUB, UNSUB, etc.)
-                if (buf[0] == 'P' || buf[0] == 'S' || buf[0] == 'U' || buf[0] == 'H') {
-                    // Truncate long payloads for logging
-                    char log_buf[256];
-                    strncpy(log_buf, buf, sizeof(log_buf) - 1);
-                    log_buf[sizeof(log_buf) - 1] = '\0';
-                    ESP_LOGI(tag, ">>> %s", log_buf);
-                }
                 send(buf);
                 // Securely zero buffer before freeing (may contain credentials)
                 NATSUtil::secure_free(buf);
@@ -963,129 +1084,183 @@ class NATS {
         }
 
         void send_connect() {
-            // Build CONNECT JSON based on auth configuration
+            // Build CONNECT JSON with appropriate auth fields
             // Include headers:true to enable HPUB/HMSG support
             // Include no_responders:true to get fast failure on request/reply with no subscribers
-            const char* verbose = NATS_CONF_VERBOSE ? "true" : "false";
-            const char* pedantic = NATS_CONF_PEDANTIC ? "true" : "false";
+            const size_t buf_size = 2048;
+            char* buf = (char*)malloc(buf_size);
+            if (buf == NULL) {
+                ESP_LOGE(tag, "Failed to allocate CONNECT buffer");
+                last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                return;
+            }
 
-            switch (auth_config.type) {
-                case NATS_AUTH_JWT_NKEY: {
-                    // JWT + NKey: sign server nonce with Ed25519, send jwt/sig/nkey
-                    if (auth_config.jwt_nkey.jwt == NULL || auth_config.jwt_nkey.nkey_seed == NULL) {
-                        ESP_LOGE(tag, "JWT/NKey auth configured but jwt or nkey_seed is NULL");
-                        last_error_code = NATS_ERR_NKEY_INVALID;
-                        break;
+            int offset = snprintf(buf, buf_size,
+                "CONNECT {"
+                    "\"verbose\":%s,"
+                    "\"pedantic\":%s,"
+                    "\"lang\":\"%s\","
+                    "\"version\":\"%s\","
+                    "\"protocol\":1,"
+                    "\"headers\":true,"
+                    "\"no_responders\":true",
+                NATS_CONF_VERBOSE ? "true" : "false",
+                NATS_CONF_PEDANTIC ? "true" : "false",
+                NATS_CLIENT_LANG,
+                NATS_CLIENT_VERSION);
+            if (offset < 0 || (size_t)offset >= buf_size) {
+                ESP_LOGE(tag, "CONNECT buffer overflow");
+                NATSUtil::secure_free(buf);
+                return;
+            }
+
+            // Add authentication fields based on method
+            switch (auth_config.method) {
+                case NATS_AUTH_USER_PASS:
+                    if (user != NULL && pass != NULL) {
+                        // Escape credentials to prevent JSON injection
+                        char escaped_user[NATS_MAX_CREDENTIAL_LEN * 2 + 1];
+                        char escaped_pass[NATS_MAX_CREDENTIAL_LEN * 2 + 1];
+                        if (json_escape(user, escaped_user, sizeof(escaped_user)) < 0 ||
+                            json_escape(pass, escaped_pass, sizeof(escaped_pass)) < 0) {
+                            ESP_LOGE(tag, "Failed to escape credentials");
+                            NATSUtil::secure_free(buf);
+                            return;
+                        }
+                        int n = snprintf(buf + offset, buf_size - offset,
+                            ",\"user\":\"%s\",\"pass\":\"%s\"", escaped_user, escaped_pass);
+                        if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
+                            ESP_LOGE(tag, "CONNECT buffer overflow");
+                            NATSUtil::secure_free(buf);
+                            return;
+                        }
+                        offset += n;
                     }
-                    if (server_nonce[0] == '\0') {
-                        ESP_LOGW(tag, "No server nonce received - server may not require NKey auth");
-                    }
-
-                    char sig_b64[128] = {0};
-                    char nkey_pub[64] = {0};
-
-                    int ret = NATSNKey::sign(
-                        auth_config.jwt_nkey.nkey_seed,
-                        (const uint8_t*)server_nonce, strlen(server_nonce),
-                        sig_b64, sizeof(sig_b64),
-                        nkey_pub, sizeof(nkey_pub));
-
-                    if (ret != 0) {
-                        ESP_LOGE(tag, "NKey signing failed");
-                        last_error_code = NATS_ERR_NKEY_SIGN_FAILED;
-                        break;
-                    }
-
-                    send_fmt(
-                        "CONNECT {"
-                            "\"verbose\":%s,"
-                            "\"pedantic\":%s,"
-                            "\"lang\":\"%s\","
-                            "\"version\":\"%s\","
-                            "\"protocol\":1,"
-                            "\"headers\":true,"
-                            "\"no_responders\":true,"
-                            "\"jwt\":\"%s\","
-                            "\"sig\":\"%s\","
-                            "\"nkey\":\"%s\""
-                        "}",
-                        verbose, pedantic,
-                        NATS_CLIENT_LANG, NATS_CLIENT_VERSION,
-                        auth_config.jwt_nkey.jwt,
-                        sig_b64,
-                        nkey_pub);
-
-                    // Secure zero signature and nonce
-                    NATSUtil::secure_zero(sig_b64, sizeof(sig_b64));
-                    NATSUtil::secure_zero(server_nonce, sizeof(server_nonce));
                     break;
-                }
 
-                case NATS_AUTH_TOKEN: {
-                    if (auth_config.token.token == NULL) {
-                        ESP_LOGE(tag, "Token auth configured but token is NULL");
-                        last_error_code = NATS_ERR_AUTH_FAILED;
-                        break;
+                case NATS_AUTH_TOKEN:
+                    if (auth_config.token != NULL) {
+                        int n = snprintf(buf + offset, buf_size - offset,
+                            ",\"auth_token\":\"%s\"", auth_config.token);
+                        if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
+                            ESP_LOGE(tag, "CONNECT buffer overflow");
+                            NATSUtil::secure_free(buf);
+                            return;
+                        }
+                        offset += n;
                     }
-                    send_fmt(
-                        "CONNECT {"
-                            "\"verbose\":%s,"
-                            "\"pedantic\":%s,"
-                            "\"lang\":\"%s\","
-                            "\"version\":\"%s\","
-                            "\"protocol\":1,"
-                            "\"headers\":true,"
-                            "\"no_responders\":true,"
-                            "\"auth_token\":\"%s\""
-                        "}",
-                        verbose, pedantic,
-                        NATS_CLIENT_LANG, NATS_CLIENT_VERSION,
-                        auth_config.token.token);
                     break;
-                }
 
-                case NATS_AUTH_USER_PASS: {
-                    const char* u = auth_config.user_pass.user;
-                    const char* p = auth_config.user_pass.pass;
-                    if (u != NULL && p != NULL) {
-                        send_fmt(
-                            "CONNECT {"
-                                "\"verbose\":%s,"
-                                "\"pedantic\":%s,"
-                                "\"lang\":\"%s\","
-                                "\"version\":\"%s\","
-                                "\"protocol\":1,"
-                                "\"headers\":true,"
-                                "\"no_responders\":true,"
-                                "\"user\":\"%s\","
-                                "\"pass\":\"%s\""
-                            "}",
-                            verbose, pedantic,
-                            NATS_CLIENT_LANG, NATS_CLIENT_VERSION,
-                            u, p);
-                        break;
+                case NATS_AUTH_NKEY:
+                case NATS_AUTH_CREDENTIALS:
+                    // Validate NKey auth requirements
+                    if (auth_config.nkey_seed != NULL && auth_config.sign_fn == NULL) {
+                        ESP_LOGE(tag, "NKey auth requires sign_fn callback");
+                        last_error_code = NATS_ERR_INVALID_CONFIG;
+                        NATSUtil::secure_free(buf);
+                        return;
                     }
-                    // Fall through to no-auth if user/pass are NULL
-                }
-                // fallthrough
+                    if (auth_config.nkey_seed != NULL && server_nonce[0] == '\0') {
+                        ESP_LOGW(tag, "NKey auth: no server nonce received, signature will be skipped");
+                    }
+                    // JWT token
+                    if (auth_config.jwt != NULL) {
+                        int n = snprintf(buf + offset, buf_size - offset,
+                            ",\"jwt\":\"%s\"", auth_config.jwt);
+                        if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
+                            ESP_LOGE(tag, "CONNECT buffer overflow");
+                            NATSUtil::secure_free(buf);
+                            return;
+                        }
+                        offset += n;
+                    }
+                    // NKey signature (sign server nonce with seed)
+                    if (auth_config.nkey_seed != NULL && auth_config.sign_fn != NULL && server_nonce[0] != '\0') {
+                        if (auth_config.nkey_public == NULL) {
+                            ESP_LOGE(tag, "NKey auth requires nkey_public key");
+                            last_error_code = NATS_ERR_INVALID_CONFIG;
+                            NATSUtil::secure_free(buf);
+                            return;
+                        }
+                        uint8_t signature[64];
+                        size_t sig_len = 0;
+                        if (auth_config.sign_fn(
+                                (const uint8_t*)server_nonce, strlen(server_nonce),
+                                signature, &sig_len,
+                                auth_config.nkey_seed)) {
+                            if (sig_len != 64) {
+                                ESP_LOGE(tag, "NKey signature has unexpected length: %zu (expected 64)", sig_len);
+                            } else {
+                                // Base64-encode signature for CONNECT
+                                char sig_b64[128];
+                                int b64_ret = NATSUtil::base64_encode(signature, sig_len, sig_b64, sizeof(sig_b64));
+                                if (b64_ret < 0) {
+                                    ESP_LOGE(tag, "Failed to base64-encode NKey signature");
+                                } else {
+                                    int n = snprintf(buf + offset, buf_size - offset,
+                                        ",\"sig\":\"%s\"", sig_b64);
+                                    if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
+                                        ESP_LOGE(tag, "CONNECT buffer overflow");
+                                        NATSUtil::secure_free(buf);
+                                        return;
+                                    }
+                                    offset += n;
+                                    // Include nkey public key
+                                    if (auth_config.nkey_public != NULL) {
+                                        int n2 = snprintf(buf + offset, buf_size - offset,
+                                            ",\"nkey\":\"%s\"", auth_config.nkey_public);
+                                        if (n2 < 0 || (size_t)n2 >= (buf_size - (size_t)offset)) {
+                                            ESP_LOGE(tag, "CONNECT buffer overflow");
+                                            NATSUtil::secure_free(buf);
+                                            return;
+                                        }
+                                        offset += n2;
+                                    }
+                                }
+                            }
+                        } else {
+                            ESP_LOGE(tag, "NKey signature failed");
+                        }
+                    }
+                    break;
+
                 case NATS_AUTH_NONE:
                 default:
-                    send_fmt(
-                        "CONNECT {"
-                            "\"verbose\":%s,"
-                            "\"pedantic\":%s,"
-                            "\"lang\":\"%s\","
-                            "\"version\":\"%s\","
-                            "\"protocol\":1,"
-                            "\"headers\":true,"
-                            "\"no_responders\":true"
-                        "}",
-                        verbose, pedantic,
-                        NATS_CLIENT_LANG, NATS_CLIENT_VERSION);
+                    // Legacy fallback: use user/pass if set via constructor
+                    if (user != NULL && pass != NULL) {
+                        char escaped_user[NATS_MAX_CREDENTIAL_LEN * 2 + 1];
+                        char escaped_pass[NATS_MAX_CREDENTIAL_LEN * 2 + 1];
+                        if (json_escape(user, escaped_user, sizeof(escaped_user)) < 0 ||
+                            json_escape(pass, escaped_pass, sizeof(escaped_pass)) < 0) {
+                            ESP_LOGE(tag, "Failed to escape credentials");
+                            NATSUtil::secure_free(buf);
+                            return;
+                        }
+                        int n = snprintf(buf + offset, buf_size - offset,
+                            ",\"user\":\"%s\",\"pass\":\"%s\"", escaped_user, escaped_pass);
+                        if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
+                            ESP_LOGE(tag, "CONNECT buffer overflow");
+                            NATSUtil::secure_free(buf);
+                            return;
+                        }
+                        offset += n;
+                    }
                     break;
             }
+
+            // Close JSON
+            int close_n = snprintf(buf + offset, buf_size - offset, "}");
+            if (close_n < 0 || (size_t)close_n >= (buf_size - (size_t)offset)) {
+                ESP_LOGE(tag, "CONNECT buffer overflow at close");
+                NATSUtil::secure_free(buf);
+                return;
+            }
+
+            send(buf);
+            NATSUtil::secure_free(buf);
         }
 
+        // TODO(#6): Remove legacy socket read_bytes path - use transport->read_bytes()
         /**
          * Read exactly n bytes from socket (for binary payloads like MSG/HMSG)
          * Does NOT interpret \r or \n specially - reads raw bytes
@@ -1133,6 +1308,13 @@ class NATS {
                     ret = ::recv(sockfd, buf + total_read, to_read, 0);
                 }
 
+                // mbedtls 1.3 may emit WANT_READ/WANT_WRITE mid-stream (post-handshake
+                // NewSessionTicket etc.); retry instead of tearing down the connection.
+                if (NATS_TLS_IS_RETRYABLE(ret)) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    continue;
+                }
+
                 if (ret <= 0) {
                     if (ret < 0) {
                         ESP_LOGE(tag, "Read error: %d", ret);
@@ -1151,6 +1333,7 @@ class NATS {
             return buf;
         }
 
+        // TODO(#6): Remove legacy socket skip_bytes path - use transport->skip_bytes()
         /**
          * Skip exactly n bytes from socket (consume trailing \r\n after payloads)
          */
@@ -1181,6 +1364,11 @@ class NATS {
                     ret = ::recv(sockfd, discard, to_read, 0);
                 }
 
+                if (NATS_TLS_IS_RETRYABLE(ret)) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    continue;
+                }
+
                 if (ret <= 0) {
                     if (ret < 0) {
                         ESP_LOGE(tag, "Skip bytes error: %d", ret);
@@ -1195,6 +1383,7 @@ class NATS {
             if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
         }
 
+        // TODO(#6): Remove legacy socket readline path - use transport->read_line()
         char* client_readline(size_t cap = 128) {
             // Use transport if available
             if (transport != NULL && transport->is_connected()) {
@@ -1233,6 +1422,10 @@ class NATS {
                     ret = esp_tls_conn_read(tls, &c, 1);
                 } else {
                     ret = ::recv(sockfd, &c, 1, 0);
+                }
+                if (NATS_TLS_IS_RETRYABLE(ret)) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    continue;
                 }
                 if (ret <= 0) {
                     // Connection closed (0) or error (-1)
@@ -1285,6 +1478,88 @@ class NATS {
 
         void recv() {
             char* buf = client_readline();
+
+            // Handle INFO before strtok to preserve JSON integrity
+            // (strtok splits on spaces and would destroy the JSON payload)
+            if (strncmp(buf, "INFO ", 5) == 0) {
+                const char* json_str = buf + 5;
+                while (*json_str == ' ') json_str++;  // Skip extra whitespace
+
+                bool server_tls_required = false;
+                if (*json_str == '{') {
+                    cJSON* info_json = cJSON_Parse(json_str);
+                    if (info_json != NULL) {
+                        // Extract max_payload
+                        cJSON* max_payload_item = cJSON_GetObjectItemCaseSensitive(info_json, "max_payload");
+                        if (cJSON_IsNumber(max_payload_item) && max_payload_item->valuedouble > 0) {
+                            server_max_payload = (size_t)max_payload_item->valuedouble;
+                            ESP_LOGI(tag, "Server max_payload: %zu bytes", server_max_payload);
+                        }
+                        // Check if server requires TLS
+                        cJSON* tls_required_item = cJSON_GetObjectItemCaseSensitive(info_json, "tls_required");
+                        if (cJSON_IsTrue(tls_required_item)) {
+                            server_tls_required = true;
+                            ESP_LOGI(tag, "Server requires TLS");
+                        }
+                        // Extract server nonce for NKey authentication
+                        server_nonce[0] = '\0';  // Clear stale nonce before parsing new INFO
+                        cJSON* nonce_item = cJSON_GetObjectItemCaseSensitive(info_json, "nonce");
+                        if (cJSON_IsString(nonce_item) && nonce_item->valuestring != NULL) {
+                            size_t nonce_len = strlen(nonce_item->valuestring);
+                            if (nonce_len < sizeof(server_nonce)) {
+                                memcpy(server_nonce, nonce_item->valuestring, nonce_len);
+                                server_nonce[nonce_len] = '\0';
+                                ESP_LOGD(tag, "Server nonce: %s", server_nonce);
+                            }
+                        }
+                        cJSON_Delete(info_json);
+                    } else {
+                        ESP_LOGW(tag, "Failed to parse INFO JSON");
+                    }
+                }
+
+                // NATS STARTTLS: Upgrade to TLS if server requires it and TLS is configured.
+                // Guard against upgrading a connection that's already TLS: if tls (esp-tls
+                // handle) is set, or mbedtls direct is in use, we're already encrypted —
+                // attempting upgrade_to_tls() on a TLS socket fails and wedges reconnect.
+                if (server_tls_required && transport == NULL) {
+                    bool already_tls = (tls != NULL) || using_mbedtls_directly;
+                    if (already_tls) {
+                        ESP_LOGI(tag, "Server requires TLS - already secured (native TLS)");
+                    } else {
+                        if (!tls_config.enabled) {
+                            ESP_LOGE(tag, "Server requires TLS but TLS not configured");
+                            last_error_code = NATS_ERR_TLS_CONNECTION_FAILED;
+                            disconnect();
+                            free(buf);
+                            return;
+                        }
+                        if (!upgrade_to_tls()) {
+                            ESP_LOGE(tag, "TLS upgrade failed");
+                            disconnect();
+                            free(buf);
+                            return;
+                        }
+                    }
+                } else if (server_tls_required && transport != NULL) {
+                    ESP_LOGI(tag, "Server requires TLS - already secured via transport (wss://)");
+                }
+
+                // Only perform handshake on first INFO (avoid duplicate CONNECT on async INFO updates)
+                if (!connected) {
+                    send_connect();
+                    connected = true;
+                    restore_subscriptions();
+                    if (on_connect != NULL) on_connect();
+                    send_pending_messages();
+                } else {
+                    // Already connected - just update server capabilities
+                    ESP_LOGD(tag, "Received async INFO update (already connected)");
+                }
+                free(buf);
+                return;
+            }
+
             size_t argc = 0;
             const char* argv[NATS_MAX_ARGV] = {};
             for (int i = 0; i < NATS_MAX_ARGV; i++) {
@@ -1340,6 +1615,8 @@ class NATS {
                 if (sub != NULL && !sub->is_marked_for_deletion()) {
                     // Add reference to prevent deletion during callback
                     sub->add_ref();
+                    // Clear timeout under mutex to prevent races with timeout check
+                    sub->clear_timeout();
                     // Cache whether this will max out BEFORE calling callback
                     will_max_out = (sub->max_wanted > 0 && sub->received + 1 >= sub->max_wanted);
                 } else {
@@ -1348,8 +1625,6 @@ class NATS {
                 xSemaphoreGiveRecursive(mutex);
 
                 if (sub != NULL) {
-                    // Clear timeout to prevent stale timeout callbacks
-                    sub->clear_timeout();
                     // Call user callback WITHOUT holding mutex to prevent deadlock
                     sub->call(e);
 
@@ -1363,6 +1638,16 @@ class NATS {
                     } else if (will_max_out) {
                         // Mark for deletion - will be deleted when ref_count reaches 0
                         sub->mark_for_deletion();
+                        // Now that it's marked, re-check immediately. Otherwise
+                        // a max_wanted=1 sub (e.g. a request inbox / JS ack
+                        // inbox) leaks its sid forever — no further messages
+                        // will ever arrive on it to trigger the lazy cleanup,
+                        // so subs[] fills up and we hit the 1024 limit.
+                        if (sub->can_delete()) {
+                            subs[sid] = NULL;
+                            free_sids.push(sid);
+                            delete sub;
+                        }
                     }
                     xSemaphoreGiveRecursive(mutex);
                 }
@@ -1425,6 +1710,19 @@ class NATS {
                 metrics.msgs_received++;
                 metrics.bytes_received += total_size;
 
+                // Auto-respond to JetStream flow-control heartbeats (Status: 100)
+                // Flow control messages are headers-only with a reply-to that must be echoed back
+                if (data_size == 0 && e.reply != NULL && e.reply[0] != '\0' && header_buf != NULL) {
+                    if (strstr(header_buf, "Status: 100") != NULL) {
+                        ESP_LOGD(tag, "Auto-responding to flow control heartbeat -> %s", e.reply);
+                        publish(e.reply, "");
+                        // Don't deliver flow control messages to user callbacks
+                        free(full_buf);
+                        free(buf);
+                        return;
+                    }
+                }
+
                 // Get callback and cache maxed check using reference counting (Issues #1, #7)
                 xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
                 Sub* sub = subs[sid];
@@ -1432,6 +1730,8 @@ class NATS {
                 if (sub != NULL && !sub->is_marked_for_deletion()) {
                     // Add reference to prevent deletion during callback
                     sub->add_ref();
+                    // Clear timeout under mutex to prevent races with timeout check
+                    sub->clear_timeout();
                     // Cache whether this will max out BEFORE calling callback
                     will_max_out = (sub->max_wanted > 0 && sub->received + 1 >= sub->max_wanted);
                 } else {
@@ -1440,8 +1740,6 @@ class NATS {
                 xSemaphoreGiveRecursive(mutex);
 
                 if (sub != NULL) {
-                    // Clear timeout to prevent stale timeout callbacks
-                    sub->clear_timeout();
                     // Call user callback WITHOUT holding mutex to prevent deadlock
                     sub->call(e);
 
@@ -1455,6 +1753,16 @@ class NATS {
                     } else if (will_max_out) {
                         // Mark for deletion - will be deleted when ref_count reaches 0
                         sub->mark_for_deletion();
+                        // Now that it's marked, re-check immediately. Otherwise
+                        // a max_wanted=1 sub (e.g. a request inbox / JS ack
+                        // inbox) leaks its sid forever — no further messages
+                        // will ever arrive on it to trigger the lazy cleanup,
+                        // so subs[] fills up and we hit the 1024 limit.
+                        if (sub->can_delete()) {
+                            subs[sid] = NULL;
+                            free_sids.push(sid);
+                            delete sub;
+                        }
                     }
                     xSemaphoreGiveRecursive(mutex);
                 }
@@ -1466,17 +1774,10 @@ class NATS {
                 // Log the server's error message for debugging
                 if (argc > 1 && argv[1] != NULL) {
                     ESP_LOGE(tag, "Server error: %s", argv[1]);
-                    // Detect auth errors
-                    if (strstr(argv[1], "Authorization") != NULL ||
-                        strstr(argv[1], "authentication") != NULL) {
-                        last_error_code = NATS_ERR_AUTH_FAILED;
-                    } else {
-                        last_error_code = NATS_ERR_PROTOCOL_ERROR;
-                    }
                 } else {
                     ESP_LOGE(tag, "Server error (no details)");
-                    last_error_code = NATS_ERR_PROTOCOL_ERROR;
                 }
+                last_error_code = NATS_ERR_PROTOCOL_ERROR;
                 if (on_error != NULL) on_error();
                 disconnect();
             }
@@ -1488,81 +1789,7 @@ class NATS {
                 outstanding_pings--;
                 if (state_mutex != NULL) xSemaphoreGiveRecursive(state_mutex);
             }
-            else if (strcmp(argv[0], NATS_CTRL_INFO) == 0) {
-                // Parse INFO JSON for server capabilities (Issue #58)
-                bool server_tls_required = false;
-                if (argc > 1 && argv[1] != NULL) {
-                    // Extract max_payload from INFO JSON
-                    const char* max_payload_key = "\"max_payload\":";
-                    const char* pos = strstr(argv[1], max_payload_key);
-                    if (pos != NULL) {
-                        pos += strlen(max_payload_key);
-                        size_t parsed_max = 0;
-                        while (*pos >= '0' && *pos <= '9') {
-                            parsed_max = parsed_max * 10 + (*pos - '0');
-                            pos++;
-                        }
-                        if (parsed_max > 0) {
-                            server_max_payload = parsed_max;
-                            ESP_LOGI(tag, "Server max_payload: %zu bytes", server_max_payload);
-                        }
-                    }
-                    // Check if server requires TLS (STARTTLS style)
-                    if (strstr(argv[1], "\"tls_required\":true") != NULL) {
-                        server_tls_required = true;
-                        ESP_LOGI(tag, "Server requires TLS");
-                    }
-                    // Extract nonce for JWT/NKey authentication
-                    const char* nonce_key = "\"nonce\":\"";
-                    const char* nonce_pos = strstr(argv[1], nonce_key);
-                    if (nonce_pos != NULL) {
-                        nonce_pos += strlen(nonce_key);
-                        const char* nonce_end = strchr(nonce_pos, '"');
-                        if (nonce_end != NULL) {
-                            size_t nonce_len = nonce_end - nonce_pos;
-                            if (nonce_len < NATS_NONCE_MAX_LEN) {
-                                memcpy(server_nonce, nonce_pos, nonce_len);
-                                server_nonce[nonce_len] = '\0';
-                                ESP_LOGI(tag, "Server nonce received (%zu bytes)", nonce_len);
-                            }
-                        }
-                    }
-                }
-
-                // NATS STARTTLS: Upgrade to TLS if server requires it and TLS is configured
-                // Note: Skip TLS upgrade for transport connections (WebSocket) since:
-                // - wss:// already provides TLS at the transport layer
-                // - ws:// cannot be upgraded to TLS mid-connection
-                if (server_tls_required && tls != NULL) {
-                    // Already connected with TLS via esp_tls - no upgrade needed
-                    ESP_LOGI(tag, "Server requires TLS - already connected with TLS");
-                } else if (server_tls_required && transport != NULL) {
-                    // For WebSocket transport, TLS is handled at transport level (wss://)
-                    ESP_LOGI(tag, "Server requires TLS - already secured via transport (wss://)");
-                } else if (server_tls_required && transport == NULL) {
-                    if (!tls_config.enabled) {
-                        ESP_LOGE(tag, "Server requires TLS but TLS not configured");
-                        last_error_code = NATS_ERR_TLS_CONNECTION_FAILED;
-                        disconnect();
-                        free(buf);
-                        return;
-                    }
-                    if (!upgrade_to_tls()) {
-                        ESP_LOGE(tag, "TLS upgrade failed");
-                        disconnect();
-                        free(buf);
-                        return;
-                    }
-                }
-
-                send_connect();
-                connected = true;
-                // Restore existing subscriptions on reconnect (Issues #39, #55)
-                restore_subscriptions();
-                if (on_connect != NULL) on_connect();
-                // Send any pending messages that were buffered while offline
-                send_pending_messages();
-            }
+            // INFO is handled before strtok (see above) to preserve JSON integrity
             free(buf);
         }
 
@@ -1861,6 +2088,96 @@ class NATS {
             if (restored > 0) {
                 ESP_LOGI(tag, "Restored %zu subscriptions after reconnect", restored);
             }
+            if (restored > NATS_MAX_SUBSCRIPTIONS) {
+                ESP_LOGW(tag, "Restored %zu subscriptions (exceeds limit %d) - server may reject some",
+                         restored, NATS_MAX_SUBSCRIPTIONS);
+            }
+        }
+
+        /**
+         * Internal subscription creation - all subscription creation goes through here
+         * Handles SID allocation, limit checking, and optional SUB command sending
+         *
+         * @param subject Subject to subscribe to
+         * @param cb Callback for messages
+         * @param queue Queue group (optional, NULL for none)
+         * @param max_wanted Maximum messages to receive (0 for unlimited)
+         * @param timeout_ms Timeout in milliseconds (0 for no timeout)
+         * @param on_timeout Timeout callback
+         * @param send_sub Whether to send SUB command to server (false for temporary inbox subs that don't need restore)
+         * @return SID on success, -1 on failure
+         */
+        int sub_internal(const char* subject, sub_cb cb, const char* queue = NULL,
+                         int max_wanted = 0, unsigned long timeout_ms = 0,
+                         timeout_cb on_timeout = NULL, bool send_sub = true) {
+            if (subject == NULL || cb == NULL) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return -1;
+            }
+
+            // Validate subject (CR/LF injection check)
+            if (contains_crlf(subject) || contains_crlf(queue)) {
+                ESP_LOGE(tag, "Subject or queue contains CR/LF (protocol injection attempt)");
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return -1;
+            }
+
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+
+            // Enforce subscription limit
+            size_t active_subs = subs.size() - free_sids.size();
+            if (active_subs >= NATS_MAX_SUBSCRIPTIONS) {
+                ESP_LOGE(tag, "Subscription limit reached: %zu (max %d)", active_subs, NATS_MAX_SUBSCRIPTIONS);
+                xSemaphoreGiveRecursive(mutex);
+                last_error_code = NATS_ERR_TOO_MANY_SUBS;
+                return -1;
+            }
+
+            // Create subscription with subject/queue for potential restore
+            // Only store subject if send_sub is true (persistent subs that need restore)
+            Sub* sub = new Sub(cb, max_wanted, timeout_ms, on_timeout,
+                               send_sub ? subject : NULL,
+                               send_sub ? queue : NULL);
+            if (sub == NULL) {
+                xSemaphoreGiveRecursive(mutex);
+                last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                return -1;
+            }
+
+            int sid;
+            if (free_sids.empty()) {
+                sid = subs.push_back(sub);
+            } else {
+                sid = free_sids.pop();
+                subs[sid] = sub;
+            }
+
+            // Send SUB command to server if connected
+            if (connected && send_sub) {
+                if (queue != NULL && queue[0] != '\0') {
+                    send_fmt("SUB %s %s %d", subject, queue, sid);
+                } else {
+                    send_fmt("SUB %s %d", subject, sid);
+                }
+            } else if (connected) {
+                // For temporary subs (inboxes), still send SUB but don't store for restore
+                send_fmt("SUB %s %d", subject, sid);
+            }
+
+            // For bounded subs (request/reply, JetStream ack inboxes), send
+            // UNSUB <sid> <max> upfront so the server auto-unsubs after the
+            // expected number of messages. Without this, the server keeps the
+            // sid → subject mapping forever; once the client locally frees
+            // the sid (after max_wanted is reached) and a later sub_internal
+            // reuses it, the new SUB overwrites the server's mapping mid-flight,
+            // routing in-flight replies to the wrong subscription (or dropping
+            // them) and producing spurious request/JS-ack timeouts.
+            if (connected && max_wanted > 0) {
+                send_fmt("UNSUB %d %d", sid, max_wanted);
+            }
+
+            xSemaphoreGiveRecursive(mutex);
+            return sid;
         }
 
         void send_pending_messages() {
@@ -1898,7 +2215,7 @@ class NATS {
         }
 
     private:
-        // Static callback functions for mbedtls bio
+        // TODO(#6): Remove - duplicated in TcpTransport
         static int mbedtls_net_send_cb(void* ctx, const unsigned char* buf, size_t len) {
             int fd = *((int*)ctx);
             int ret = ::send(fd, buf, len, 0);
@@ -1923,7 +2240,7 @@ class NATS {
             return ret;
         }
 
-        // Clean up mbedtls resources
+        // TODO(#6): Remove - duplicated in TcpTransport::cleanup_mbedtls()
         void cleanup_mbedtls() {
             if (mbedtls_ssl) {
                 mbedtls_ssl_free(mbedtls_ssl);
@@ -1940,12 +2257,23 @@ class NATS {
                 free(mbedtls_cacert);
                 mbedtls_cacert = NULL;
             }
-            psa_crypto_initialized = false;
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+            if (mbedtls_ctr_drbg) {
+                mbedtls_ctr_drbg_free(mbedtls_ctr_drbg);
+                free(mbedtls_ctr_drbg);
+                mbedtls_ctr_drbg = NULL;
+            }
+            if (mbedtls_entropy) {
+                mbedtls_entropy_free(mbedtls_entropy);
+                free(mbedtls_entropy);
+                mbedtls_entropy = NULL;
+            }
+#endif
             using_mbedtls_directly = false;
         }
 
-        // Upgrade existing plain TCP socket to TLS (STARTTLS style)
-        // Uses mbedtls directly since esp_tls doesn't support STARTTLS
+        // TODO(#6): Remove - duplicated in TcpTransport::upgrade_to_tls()
+        //           Legacy STARTTLS path missing crt_bundle_attach support
         bool upgrade_to_tls() {
             if (!tls_config.enabled || sockfd < 0) {
                 return false;
@@ -1960,30 +2288,55 @@ class NATS {
             mbedtls_ssl = (mbedtls_ssl_context*)malloc(sizeof(mbedtls_ssl_context));
             mbedtls_conf = (mbedtls_ssl_config*)malloc(sizeof(mbedtls_ssl_config));
             mbedtls_cacert = (mbedtls_x509_crt*)malloc(sizeof(mbedtls_x509_crt));
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+            mbedtls_entropy = (mbedtls_entropy_context*)malloc(sizeof(mbedtls_entropy_context));
+            mbedtls_ctr_drbg = (mbedtls_ctr_drbg_context*)malloc(sizeof(mbedtls_ctr_drbg_context));
+#endif
 
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+            if (!mbedtls_ssl || !mbedtls_conf || !mbedtls_cacert || !mbedtls_entropy || !mbedtls_ctr_drbg) {
+#else
             if (!mbedtls_ssl || !mbedtls_conf || !mbedtls_cacert) {
+#endif
                 ESP_LOGE(tag, "Failed to allocate mbedtls contexts");
                 cleanup_mbedtls();
                 last_error_code = NATS_ERR_OUT_OF_MEMORY;
                 return false;
             }
 
-            // Initialize PSA crypto (provides RNG for TLS)
-            if (!psa_crypto_initialized) {
-                psa_status_t status = psa_crypto_init();
-                if (status != PSA_SUCCESS) {
-                    ESP_LOGE(tag, "psa_crypto_init failed: %d", (int)status);
-                    cleanup_mbedtls();
-                    last_error_code = NATS_ERR_TLS_INIT_FAILED;
-                    return false;
-                }
-                psa_crypto_initialized = true;
-            }
-
             // Initialize contexts
             mbedtls_ssl_init(mbedtls_ssl);
             mbedtls_ssl_config_init(mbedtls_conf);
             mbedtls_x509_crt_init(mbedtls_cacert);
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+            mbedtls_entropy_init(mbedtls_entropy);
+            mbedtls_ctr_drbg_init(mbedtls_ctr_drbg);
+
+            // Seed the random number generator (mbedtls 3.x only; 4.x uses PSA Crypto RNG)
+            ret = mbedtls_ctr_drbg_seed(mbedtls_ctr_drbg, mbedtls_entropy_func, mbedtls_entropy,
+                                        (const unsigned char*)"nats_tls", 8);
+            if (ret != 0) {
+                mbedtls_strerror(ret, err_buf, sizeof(err_buf));
+                ESP_LOGE(tag, "mbedtls_ctr_drbg_seed failed: %s (0x%x)", err_buf, -ret);
+                cleanup_mbedtls();
+                last_error_code = NATS_ERR_TLS_INIT_FAILED;
+                return false;
+            }
+#endif
+
+            // Parse CA certificate
+            if (tls_config.ca_cert != NULL && tls_config.ca_cert_len > 0) {
+                ret = mbedtls_x509_crt_parse(mbedtls_cacert,
+                                             (const unsigned char*)tls_config.ca_cert,
+                                             tls_config.ca_cert_len);
+                if (ret != 0) {
+                    mbedtls_strerror(ret, err_buf, sizeof(err_buf));
+                    ESP_LOGE(tag, "mbedtls_x509_crt_parse failed: %s (0x%x)", err_buf, -ret);
+                    cleanup_mbedtls();
+                    last_error_code = NATS_ERR_TLS_INIT_FAILED;
+                    return false;
+                }
+            }
 
             // Set up SSL config
             ret = mbedtls_ssl_config_defaults(mbedtls_conf,
@@ -1999,39 +2352,21 @@ class NATS {
             }
 
             // Configure certificate verification
-            bool ca_configured = false;
-#ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
-            if (tls_config.crt_bundle_attach != NULL) {
-                typedef int (*crt_bundle_attach_fn)(mbedtls_ssl_config*);
-                ((crt_bundle_attach_fn)tls_config.crt_bundle_attach)(mbedtls_conf);
-                ca_configured = true;
-                ESP_LOGI(tag, "Using ESP-IDF certificate bundle for TLS");
-            }
-#endif
-            if (!ca_configured && tls_config.ca_cert != NULL && tls_config.ca_cert_len > 0) {
-                ret = mbedtls_x509_crt_parse(mbedtls_cacert,
-                                             (const unsigned char*)tls_config.ca_cert,
-                                             tls_config.ca_cert_len);
-                if (ret != 0) {
-                    mbedtls_strerror(ret, err_buf, sizeof(err_buf));
-                    ESP_LOGE(tag, "mbedtls_x509_crt_parse failed: %s (0x%x)", err_buf, -ret);
-                    cleanup_mbedtls();
-                    last_error_code = NATS_ERR_TLS_INIT_FAILED;
-                    return false;
-                }
+            if (tls_config.ca_cert != NULL) {
                 mbedtls_ssl_conf_ca_chain(mbedtls_conf, mbedtls_cacert, NULL);
-                ca_configured = true;
-            }
-
-            if (ca_configured && !tls_config.skip_cert_verification) {
-                mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-            } else if (ca_configured) {
-                mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+                if (tls_config.skip_cert_verification) {
+                    mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+                } else {
+                    mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+                }
             } else {
                 mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_NONE);
             }
 
-            // In mbedtls 4.x (ESP-IDF v6+), RNG is handled automatically via PSA crypto.
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+            // mbedtls 3.x requires explicit RNG wiring; 4.x uses PSA Crypto internally
+            mbedtls_ssl_conf_rng(mbedtls_conf, mbedtls_ctr_drbg_random, mbedtls_ctr_drbg);
+#endif
 
             // Set up SSL context
             ret = mbedtls_ssl_setup(mbedtls_ssl, mbedtls_conf);
@@ -2132,7 +2467,9 @@ class NATS {
                     while (!connected && (NATSUtil::millis() - start_time) < timeout_ms) {
                         // Check for incoming data
                         if (transport->has_data_available(100)) {  // 100ms timeout
+                            if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                             recv();  // Process INFO message, send CONNECT
+                            if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                         }
                         vTaskDelay(pdMS_TO_TICKS(10));
                     }
@@ -2163,72 +2500,10 @@ class NATS {
             return false;
         }
 
-        bool try_connect_tls(const nats_server_t& server) {
-            ESP_LOGI(tag, "Connecting to %s:%d with TLS (esp_tls)...", server.hostname, server.port);
-
-            esp_tls_cfg_t cfg = {};
-            cfg.timeout_ms = 30000;
-
-            if (tls_config.ca_cert != NULL && tls_config.ca_cert_len > 0) {
-                cfg.cacert_buf = (const unsigned char*)tls_config.ca_cert;
-                cfg.cacert_bytes = tls_config.ca_cert_len;
-            }
-            if (tls_config.client_cert != NULL && tls_config.client_cert_len > 0) {
-                cfg.clientcert_buf = (const unsigned char*)tls_config.client_cert;
-                cfg.clientcert_bytes = tls_config.client_cert_len;
-            }
-            if (tls_config.client_key != NULL && tls_config.client_key_len > 0) {
-                cfg.clientkey_buf = (const unsigned char*)tls_config.client_key;
-                cfg.clientkey_bytes = tls_config.client_key_len;
-            }
-            if (tls_config.skip_cert_verification) {
-                cfg.skip_common_name = true;
-            }
-#ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
-            if (tls_config.crt_bundle_attach != NULL) {
-                cfg.crt_bundle_attach = (esp_err_t (*)(void*))tls_config.crt_bundle_attach;
-            }
-#endif
-
-            tls = esp_tls_init();
-            if (tls == NULL) {
-                ESP_LOGE(tag, "Failed to allocate esp_tls");
-                last_error_code = NATS_ERR_TLS_INIT_FAILED;
-                return false;
-            }
-
-            int ret = esp_tls_conn_new_sync(server.hostname, strlen(server.hostname),
-                                             server.port, &cfg, tls);
-            if (ret != 1) {
-                ESP_LOGE(tag, "esp_tls_conn_new_sync failed: %d", ret);
-                esp_tls_conn_destroy(tls);
-                tls = NULL;
-                last_error_code = NATS_ERR_TLS_CONNECTION_FAILED;
-                return false;
-            }
-
-            // Get the underlying socket fd for compatibility
-            if (esp_tls_get_conn_sockfd(tls, &sockfd) != ESP_OK) {
-                ESP_LOGE(tag, "Failed to get socket fd from esp_tls");
-                esp_tls_conn_destroy(tls);
-                tls = NULL;
-                last_error_code = NATS_ERR_TLS_CONNECTION_FAILED;
-                return false;
-            }
-
-            ESP_LOGI(tag, "TLS connection established to %s:%d", server.hostname, server.port);
-            last_error_code = NATS_ERR_NONE;
-            return true;
-        }
-
+        // TODO(#6): Remove - duplicated in TcpTransport::try_connect_to_host()
         bool try_connect_to_server(const nats_server_t& server) {
-            // If TLS is pre-configured, connect with TLS from the start using esp_tls
-            // (some NATS servers require TLS on connect, not STARTTLS)
-            if (tls_config.enabled) {
-                return try_connect_tls(server);
-            }
-
-            // Plain TCP connection (may upgrade to TLS later via STARTTLS)
+            // NATS uses STARTTLS style: always connect plain TCP first,
+            // then upgrade to TLS after receiving INFO with tls_required
             struct addrinfo hints = {};
             struct addrinfo *result, *rp;
             char port_str[6];
@@ -2371,7 +2646,9 @@ class NATS {
                             FD_SET(fd_to_check, &rfds);
                             int ret = select(fd_to_check + 1, &rfds, NULL, NULL, &tv);
                             if (ret > 0 && FD_ISSET(fd_to_check, &rfds)) {
+                                if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                                 recv();  // Process INFO message, send CONNECT
+                                if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                             }
                         }
                         vTaskDelay(pdMS_TO_TICKS(10));  // Small delay to prevent busy loop
@@ -2409,6 +2686,7 @@ class NATS {
 
         void disconnect() {
             if (!connected && (transport == NULL || !transport->is_connected())) return;
+            last_reconnect_attempt = NATSUtil::millis();
             connected = false;
             connect_state = DISCONNECTED;
             async_connect_cb = NULL;
@@ -2417,9 +2695,19 @@ class NATS {
                 last_error_code = NATS_ERR_DISCONNECTED;
             }
 
-            // Disconnect transport if using transport abstraction
+            // Disconnect transport if using transport abstraction.
+            // Hold io_mutex across teardown: any in-flight send_fmt/
+            // send/send_raw/send_binary on another task already holds
+            // io_mutex (see Patches 5/6), so taking it here forces us
+            // to wait until that send returns before we destroy the
+            // underlying WS client. Without this, a publisher_task
+            // could be mid-esp_websocket_client_send_bin while the main
+            // task tears down the client, causing a use-after-free
+            // inside esp_websocket_client_dispatch_event.
             if (transport != NULL) {
+                if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
                 transport->disconnect();
+                if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                 // Don't clean up legacy resources when using transport
                 if (on_disconnect != NULL) on_disconnect();
                 return;
@@ -2454,8 +2742,6 @@ class NATS {
             disconnect();
 
             // Clean up subscriptions with mutex protection
-            // Note: We set elements to NULL but don't resize the array
-            // since NATSUtil::Array doesn't have a clear() method
             if (mutex != NULL) {
                 xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
                 for (size_t i = 0; i < subs.size(); i++) {
@@ -2504,6 +2790,8 @@ class NATS {
             }
             // PUB protocol: PUB <subject> [reply-to] <#bytes>\r\n[payload]\r\n
             // Note: reply-to is optional - don't include extra space if not present
+            // Atomic header+body (see publish_binary for race rationale).
+            if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
             if (replyto != NULL && replyto[0] != '\0') {
                 send_fmt("PUB %s %s %lu",
                         subject,
@@ -2515,6 +2803,7 @@ class NATS {
                         (unsigned long)msg_len);
             }
             send((msg == NULL)? "" : msg);
+            if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
             metrics.msgs_sent++;
         }
         void publish(const char* subject, const bool msg) {
@@ -2533,6 +2822,12 @@ class NATS {
                 last_error_code = NATS_ERR_INVALID_ARG;
                 return;
             }
+            // Validate data pointer
+            if (data == NULL && data_len > 0) {
+                ESP_LOGE(tag, "publish_binary: data is NULL but data_len is %zu", data_len);
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return;
+            }
             // Enforce server max_payload limit
             if (data_len > server_max_payload) {
                 ESP_LOGE(tag, "Binary message too large: %zu bytes (server max: %zu)", data_len, server_max_payload);
@@ -2540,16 +2835,27 @@ class NATS {
                 return;
             }
             if (!connected) {
-                // Can't buffer binary data easily, just skip
+                // Binary messages cannot be buffered (pending_msg_t is string-based)
+                // Set error code so caller knows the message was dropped
+                ESP_LOGW(tag, "Binary publish dropped: not connected (binary messages are not buffered)");
+                last_error_code = NATS_ERR_NOT_CONNECTED;
                 return;
             }
             // PUB protocol: PUB <subject> [reply-to] <#bytes>\r\n[payload]\r\n
+            // Hold io_mutex across the header AND payload writes so a
+            // concurrent publish/PING/SUB from another task can't interleave
+            // its bytes between our PUB header and body — that would corrupt
+            // the protocol stream and the server will respond with
+            // -ERR 'Unknown Protocol Operation' and close the connection.
+            // io_mutex is recursive; send_fmt/send_binary will re-acquire it.
+            if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
             if (replyto != NULL && replyto[0] != '\0') {
                 send_fmt("PUB %s %s %zu", subject, replyto, data_len);
             } else {
                 send_fmt("PUB %s %zu", subject, data_len);
             }
             send_binary(data, data_len);
+            if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
             metrics.msgs_sent++;
         }
 
@@ -2654,47 +2960,16 @@ class NATS {
         }
 
         int subscribe(const char* subject, sub_cb cb, const char* queue = NULL, const int max_wanted = 0) {
-            if (!connected) return -1;
+            if (!connected) {
+                last_error_code = NATS_ERR_NOT_CONNECTED;
+                return -1;
+            }
             // Validate subject format (Issues #26, #41) - wildcards allowed in subscribe
-            if (!validate_subject_format(subject, true)) {  // true = wildcards allowed
+            if (!validate_subject_format(subject, true)) {
                 last_error_code = NATS_ERR_INVALID_SUBJECT;
                 return -1;
             }
-            // Prevent protocol injection via CR/LF in subject or queue
-            if (contains_crlf(subject) || contains_crlf(queue)) {
-                ESP_LOGE(tag, "Subject or queue contains CR/LF (protocol injection attempt)");
-                last_error_code = NATS_ERR_INVALID_ARG;
-                return -1;
-            }
-
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-
-            // Enforce subscription limit
-            size_t active_subs = subs.size() - free_sids.size();
-            if (active_subs >= NATS_MAX_SUBSCRIPTIONS) {
-                ESP_LOGE(tag, "Subscription limit reached: %zu (max %d)", active_subs, NATS_MAX_SUBSCRIPTIONS);
-                xSemaphoreGiveRecursive(mutex);
-                last_error_code = NATS_ERR_TOO_MANY_SUBS;
-                return -1;
-            }
-
-            // Store subject/queue for reconnection restoration (Issues #39, #55)
-            Sub* sub = new Sub(cb, max_wanted, 0, NULL, subject, queue);
-            int sid;
-            if (free_sids.empty()) {
-                sid = subs.push_back(sub);
-            } else {
-                sid = free_sids.pop();
-                subs[sid] = sub;
-            }
-            // SUB protocol: SUB <subject> [queue group] <sid>
-            if (queue != NULL && queue[0] != '\0') {
-                send_fmt("SUB %s %s %d", subject, queue, sid);
-            } else {
-                send_fmt("SUB %s %d", subject, sid);
-            }
-            xSemaphoreGiveRecursive(mutex);
-            return sid;
+            return sub_internal(subject, cb, queue, max_wanted, 0, NULL, true);
         }
 
         void unsubscribe(const int sid) {
@@ -2749,17 +3024,12 @@ class NATS {
                 return -1;
             }
 
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            Sub* sub = new Sub(cb, max_wanted, timeout_ms, on_timeout);
-            int sid;
-            if (free_sids.empty()) {
-                sid = subs.push_back(sub);
-            } else {
-                sid = free_sids.pop();
-                subs[sid] = sub;
+            // Use sub_internal with send_sub=false (inbox doesn't need restore on reconnect)
+            int sid = sub_internal(inbox, cb, NULL, max_wanted, timeout_ms, on_timeout, false);
+            if (sid < 0) {
+                free(inbox);
+                return -1;
             }
-            send_fmt("SUB %s %d", inbox, sid);
-            xSemaphoreGiveRecursive(mutex);
 
             publish(subject, msg, inbox);
             free(inbox);
@@ -2775,31 +3045,21 @@ class NATS {
             if (subject == NULL || subject[0] == 0) return -1;
             if (!connected) return -1;
 
-            // Generate inbox for receiving the JetStream ACK
             char* inbox = generate_inbox_subject();
             if (inbox == NULL) return -1;
 
-            // Subscribe to inbox first to receive ACK
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            Sub* sub = new Sub(ack_cb, 1, timeout_ms, on_timeout);
-            int sid;
-            if (free_sids.empty()) {
-                sid = subs.push_back(sub);
-            } else {
-                sid = free_sids.pop();
-                subs[sid] = sub;
+            // Use sub_internal for inbox subscription
+            int sid = sub_internal(inbox, ack_cb, NULL, 1, timeout_ms, on_timeout, false);
+            if (sid < 0) {
+                free(inbox);
+                return -1;
             }
-            send_fmt("SUB %s %d", inbox, sid);
-            xSemaphoreGiveRecursive(mutex);
 
             if (msg_id != NULL) {
-                // Use headers for message deduplication
                 char headers[256];
                 snprintf(headers, sizeof(headers), "NATS/1.0\r\nNats-Msg-Id: %s\r\n\r\n", msg_id);
-                // Publish directly to subject (not an API endpoint) with reply-to inbox
                 publish_with_headers(subject, headers, msg, inbox);
             } else {
-                // Publish directly to subject with reply-to inbox for ACK
                 publish(subject, msg, inbox);
             }
 
@@ -2807,14 +3067,14 @@ class NATS {
             return sid;
         }
 
-        /**
-         * Publish binary data via JetStream with ACK.
-         * Same as jetstream_publish but sends binary payload (e.g., msgpack).
-         * Builds the entire PUB message as a single buffer to avoid
-         * split WebSocket frames.
-         */
-        int jetstream_publish_binary(const char* subject, const uint8_t* data, size_t data_len,
-                                     sub_cb ack_cb, timeout_cb on_timeout = NULL,
+        // JetStream publish with ACK for binary payloads (msgpack/protobuf/etc.).
+        // Mirrors jetstream_publish() but routes through publish_binary so
+        // length is taken from data_len rather than strlen(msg). msg_id-based
+        // dedup not supported here yet (would need an HPUB binary path).
+        int jetstream_publish_binary(const char* subject,
+                                     const uint8_t* data, size_t data_len,
+                                     sub_cb ack_cb,
+                                     timeout_cb on_timeout = NULL,
                                      unsigned long timeout_ms = 5000) {
             if (subject == NULL || subject[0] == 0) return -1;
             if (!connected) return -1;
@@ -2822,48 +3082,14 @@ class NATS {
             char* inbox = generate_inbox_subject();
             if (inbox == NULL) return -1;
 
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            Sub* sub = new Sub(ack_cb, 1, timeout_ms, on_timeout);
-            int sid;
-            if (free_sids.empty()) {
-                sid = subs.push_back(sub);
-            } else {
-                sid = free_sids.pop();
-                subs[sid] = sub;
-            }
-            send_fmt("SUB %s %d", inbox, sid);
-            xSemaphoreGiveRecursive(mutex);
-
-            // Build entire PUB message in one buffer:
-            // "PUB <subject> <reply-to> <len>\r\n<binary_payload>\r\n"
-            char header[512];
-            int hlen = snprintf(header, sizeof(header), "PUB %s %s %zu\r\n", subject, inbox, data_len);
-            if (hlen < 0 || (size_t)hlen >= sizeof(header)) {
+            int sid = sub_internal(inbox, ack_cb, NULL, 1, timeout_ms, on_timeout, false);
+            if (sid < 0) {
                 free(inbox);
                 return -1;
             }
 
-            size_t total = hlen + data_len + 2; // +2 for trailing \r\n
-            char* msg = (char*)malloc(total);
-            if (!msg) {
-                free(inbox);
-                return -1;
-            }
+            publish_binary(subject, data, data_len, inbox);
 
-            memcpy(msg, header, hlen);
-            memcpy(msg + hlen, data, data_len);
-            memcpy(msg + hlen + data_len, "\r\n", 2);
-
-            // Send as single transport call
-            if (transport != NULL && transport->is_connected()) {
-                transport->send_data(msg, total);
-            } else {
-                // Legacy socket path
-                send_raw(msg, total);
-            }
-
-            metrics.msgs_sent++;
-            free(msg);
             free(inbox);
             return sid;
         }
@@ -2879,20 +3105,35 @@ class NATS {
             char* json = (char*)malloc(json_size);
             if (json == NULL) return -1;
 
-            int offset = snprintf(json, json_size, "{\"name\":\"%s\",\"subjects\":[", config->name);
+            // Escape user-supplied strings to prevent JSON injection
+            char escaped_name[NATS_MAX_SUBJECT_LEN * 2 + 1];
+            if (json_escape(config->name, escaped_name, sizeof(escaped_name)) < 0) {
+                ESP_LOGE(tag, "Failed to escape name (too long)");
+                free(json);
+                return -1;
+            }
+
+            int offset = snprintf(json, json_size, "{\"name\":\"%s\",\"subjects\":[", escaped_name);
             if (offset >= (int)json_size) { free(json); return -1; }
 
             // Add subjects array
             if (config->subjects != NULL) {
                 bool first = true;
+                size_t subject_count = 0;
                 for (size_t i = 0; i < NATS_MAX_SUBJECTS && config->subjects[i] != NULL; i++) {
                     if (!first) {
                         offset += snprintf(json + offset, json_size - offset, ",");
                         if (offset >= (int)json_size) { free(json); return -1; }
                     }
-                    offset += snprintf(json + offset, json_size - offset, "\"%s\"", config->subjects[i]);
+                    char escaped_subject[NATS_MAX_SUBJECT_LEN * 2 + 1];
+                    json_escape(config->subjects[i], escaped_subject, sizeof(escaped_subject));
+                    offset += snprintf(json + offset, json_size - offset, "\"%s\"", escaped_subject);
                     if (offset >= (int)json_size) { free(json); return -1; }
                     first = false;
+                    subject_count++;
+                }
+                if (subject_count >= NATS_MAX_SUBJECTS) {
+                    ESP_LOGW(tag, "Stream subjects reached limit (%d) - array may not be NULL-terminated", NATS_MAX_SUBJECTS);
                 }
             }
             offset += snprintf(json + offset, json_size - offset, "]");
@@ -2916,7 +3157,9 @@ class NATS {
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
             if (config->storage != NULL) {
-                offset += snprintf(json + offset, json_size - offset, ",\"storage\":\"%s\"", config->storage);
+                char escaped_storage[64];
+                json_escape(config->storage, escaped_storage, sizeof(escaped_storage));
+                offset += snprintf(json + offset, json_size - offset, ",\"storage\":\"%s\"", escaped_storage);
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
             if (config->replicas > 0) {
@@ -2931,7 +3174,7 @@ class NATS {
             snprintf(json + offset, json_size - offset, "}");
 
             // JetStream API uses stream name in subject path
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.STREAM.CREATE.%s", config->name);
 
             int sid = request_with_timeout(api_subject, json, response_cb, timeout_ms, on_timeout, 1);
@@ -2945,7 +3188,7 @@ class NATS {
             if (stream_name == NULL) return -1;
             if (!connected) return -1;
 
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.STREAM.DELETE.%s", stream_name);
 
             return request_with_timeout(api_subject, "", response_cb, timeout_ms, on_timeout, 1);
@@ -2957,7 +3200,7 @@ class NATS {
             if (stream_name == NULL) return -1;
             if (!connected) return -1;
 
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.STREAM.INFO.%s", stream_name);
 
             return request_with_timeout(api_subject, "", response_cb, timeout_ms, on_timeout, 1);
@@ -2975,16 +3218,28 @@ class NATS {
             char* json = (char*)malloc(json_size);
             if (json == NULL) return -1;
 
+            // Escape user-supplied strings to prevent JSON injection
+            char escaped_stream_name[256];
+            if (json_escape(config->stream_name, escaped_stream_name, sizeof(escaped_stream_name)) < 0) {
+                ESP_LOGE(tag, "Failed to escape stream name (too long)");
+                free(json);
+                return -1;
+            }
+
             // Start with stream_name and config wrapper
-            int offset = snprintf(json, json_size, "{\"stream_name\":\"%s\",\"config\":{", config->stream_name);
+            int offset = snprintf(json, json_size, "{\"stream_name\":\"%s\",\"config\":{", escaped_stream_name);
             if (offset >= (int)json_size) { free(json); return -1; }
 
             if (config->durable_name != NULL) {
-                offset += snprintf(json + offset, json_size - offset, "\"durable_name\":\"%s\",", config->durable_name);
+                char escaped_durable[256];
+                json_escape(config->durable_name, escaped_durable, sizeof(escaped_durable));
+                offset += snprintf(json + offset, json_size - offset, "\"durable_name\":\"%s\",", escaped_durable);
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
             if (config->filter_subject != NULL) {
-                offset += snprintf(json + offset, json_size - offset, "\"filter_subject\":\"%s\",", config->filter_subject);
+                char escaped_filter[256];
+                json_escape(config->filter_subject, escaped_filter, sizeof(escaped_filter));
+                offset += snprintf(json + offset, json_size - offset, "\"filter_subject\":\"%s\",", escaped_filter);
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
             if (config->deliver_all) {
@@ -2995,7 +3250,9 @@ class NATS {
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
             if (config->ack_policy != NULL) {
-                offset += snprintf(json + offset, json_size - offset, "\"ack_policy\":\"%s\",", config->ack_policy);
+                char escaped_ack[64];
+                json_escape(config->ack_policy, escaped_ack, sizeof(escaped_ack));
+                offset += snprintf(json + offset, json_size - offset, "\"ack_policy\":\"%s\",", escaped_ack);
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
             if (config->ack_wait > 0) {
@@ -3007,7 +3264,9 @@ class NATS {
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
             if (config->replay_policy != NULL) {
-                offset += snprintf(json + offset, json_size - offset, "\"replay_policy\":\"%s\",", config->replay_policy);
+                char escaped_replay[64];
+                json_escape(config->replay_policy, escaped_replay, sizeof(escaped_replay));
+                offset += snprintf(json + offset, json_size - offset, "\"replay_policy\":\"%s\",", escaped_replay);
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
 
@@ -3019,7 +3278,7 @@ class NATS {
             // Use correct API endpoint based on consumer type (NATS 2.10+ format):
             // - Named (durable): $JS.API.CONSUMER.CREATE.<stream>.<consumer_name>
             // - Ephemeral: $JS.API.CONSUMER.CREATE.<stream>
-            char api_subject[512];
+            char api_subject[1024];
             if (config->durable_name != NULL) {
                 snprintf(api_subject, sizeof(api_subject), "$JS.API.CONSUMER.CREATE.%s.%s",
                         config->stream_name, config->durable_name);
@@ -3039,7 +3298,7 @@ class NATS {
             if (stream_name == NULL || consumer_name == NULL) return -1;
             if (!connected) return -1;
 
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.CONSUMER.DELETE.%s.%s",
                     stream_name, consumer_name);
 
@@ -3049,15 +3308,21 @@ class NATS {
         // Pull messages from a JetStream consumer
         int jetstream_pull(const char* stream_name, const char* consumer_name, int batch_size,
                           sub_cb message_cb, timeout_cb on_timeout = NULL,
-                          unsigned long timeout_ms = 5000) {
+                          unsigned long timeout_ms = 5000, bool no_wait = true) {
             if (stream_name == NULL || consumer_name == NULL || batch_size <= 0) return -1;
             if (!connected) return -1;
 
             // Build pull request
             char json[128];
-            snprintf(json, sizeof(json), "{\"batch\":%d,\"no_wait\":true}", batch_size);
+            if (no_wait) {
+                snprintf(json, sizeof(json), "{\"batch\":%d,\"no_wait\":true}", batch_size);
+            } else {
+                // Long-poll mode: let the request expire based on timeout
+                int64_t expires_ns = (int64_t)timeout_ms * 1000000LL;
+                snprintf(json, sizeof(json), "{\"batch\":%d,\"expires\":%lld}", batch_size, expires_ns);
+            }
 
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.CONSUMER.MSG.NEXT.%s.%s",
                     stream_name, consumer_name);
 
@@ -3120,7 +3385,7 @@ class NATS {
 
             snprintf(json + offset, sizeof(json) - offset, "}");
 
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.CONSUMER.MSG.NEXT.%s.%s",
                     stream_name, consumer_name);
 
@@ -3169,7 +3434,7 @@ class NATS {
             offset += snprintf(json + offset, json_size - offset, "}}");
             if (offset >= (int)json_size) { free(json); return -1; }
 
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.CONSUMER.CREATE.%s", stream_name);
 
             int sid = request_with_timeout(api_subject, json, response_cb, timeout_ms, on_timeout, 1);
@@ -3190,9 +3455,17 @@ class NATS {
             char* json = (char*)malloc(json_size);
             if (json == NULL) return -1;
 
+            // Escape user-supplied strings to prevent JSON injection
+            char escaped_bucket[256];
+            if (json_escape(config->bucket, escaped_bucket, sizeof(escaped_bucket)) < 0) {
+                ESP_LOGE(tag, "Failed to escape bucket name (too long)");
+                free(json);
+                return -1;
+            }
+
             // Stream name is "KV_<bucket>" - DON'T close the object yet with ]}
             int offset = snprintf(json, json_size, "{\"name\":\"KV_%s\",\"subjects\":[\"$KV.%s.>\"]",
-                                config->bucket, config->bucket);
+                                escaped_bucket, escaped_bucket);
             if (offset >= (int)json_size) { free(json); return -1; }
 
             // KV-specific stream configuration
@@ -3220,7 +3493,9 @@ class NATS {
 
             // Storage type
             if (config->storage != NULL) {
-                offset += snprintf(json + offset, json_size - offset, ",\"storage\":\"%s\"", config->storage);
+                char escaped_storage[64];
+                json_escape(config->storage, escaped_storage, sizeof(escaped_storage));
+                offset += snprintf(json + offset, json_size - offset, ",\"storage\":\"%s\"", escaped_storage);
                 if (offset >= (int)json_size) { free(json); return -1; }
             }
 
@@ -3241,7 +3516,7 @@ class NATS {
             if (offset >= (int)json_size) { free(json); return -1; }
 
             // Use correct API endpoint with stream name in subject
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.STREAM.CREATE.KV_%s", config->bucket);
 
             int sid = request_with_timeout(api_subject, json, response_cb, timeout_ms, on_timeout, 1);
@@ -3260,13 +3535,19 @@ class NATS {
             char* json = (char*)malloc(json_size);
             if (json == NULL) return -1;
 
-            int offset = snprintf(json, json_size, "{\"last_by_subj\":\"$KV.%s.%s\"}", bucket, key);
+            // Escape user-supplied strings to prevent JSON injection
+            char escaped_bucket[256];
+            json_escape(bucket, escaped_bucket, sizeof(escaped_bucket));
+            char escaped_key[256];
+            json_escape(key, escaped_key, sizeof(escaped_key));
+
+            int offset = snprintf(json, json_size, "{\"last_by_subj\":\"$KV.%s.%s\"}", escaped_bucket, escaped_key);
             if (offset >= (int)json_size) { free(json); return -1; }
 
-            char stream_name[512];
+            char stream_name[1024];
             snprintf(stream_name, sizeof(stream_name), "KV_%s", bucket);
 
-            char api_subject[512];
+            char api_subject[1024];
             int ret = snprintf(api_subject, sizeof(api_subject), "$JS.API.STREAM.MSG.GET.%s", stream_name);
             if (ret >= (int)sizeof(api_subject)) { free(json); return -1; }
 
@@ -3303,17 +3584,11 @@ class NATS {
             char* inbox = generate_inbox_subject();
             if (inbox == NULL) return -1;
 
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            Sub* sub = new Sub(ack_cb, 1, timeout_ms, on_timeout);
-            int sid;
-            if (free_sids.empty()) {
-                sid = subs.push_back(sub);
-            } else {
-                sid = free_sids.pop();
-                subs[sid] = sub;
+            int sid = sub_internal(inbox, ack_cb, NULL, 1, timeout_ms, on_timeout, false);
+            if (sid < 0) {
+                free(inbox);
+                return -1;
             }
-            send_fmt("SUB %s %d", inbox, sid);
-            xSemaphoreGiveRecursive(mutex);
 
             publish_with_headers(subject, headers, "", inbox);
             free(inbox);
@@ -3335,17 +3610,11 @@ class NATS {
             char* inbox = generate_inbox_subject();
             if (inbox == NULL) return -1;
 
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            Sub* sub = new Sub(ack_cb, 1, timeout_ms, on_timeout);
-            int sid;
-            if (free_sids.empty()) {
-                sid = subs.push_back(sub);
-            } else {
-                sid = free_sids.pop();
-                subs[sid] = sub;
+            int sid = sub_internal(inbox, ack_cb, NULL, 1, timeout_ms, on_timeout, false);
+            if (sid < 0) {
+                free(inbox);
+                return -1;
             }
-            send_fmt("SUB %s %d", inbox, sid);
-            xSemaphoreGiveRecursive(mutex);
 
             publish_with_headers(subject, headers, "", inbox);
             free(inbox);
@@ -3359,7 +3628,7 @@ class NATS {
             if (!connected) return -1;
 
             // Get stream info to list keys
-            char stream_name[256];
+            char stream_name[1024];
             snprintf(stream_name, sizeof(stream_name), "KV_%s", bucket);
 
             return jetstream_stream_info(stream_name, response_cb, on_timeout, timeout_ms);
@@ -3385,7 +3654,7 @@ class NATS {
             if (!connected) return -1;
 
             // Create a consumer to get all messages for this key
-            char stream_name[256];
+            char stream_name[1024];
             snprintf(stream_name, sizeof(stream_name), "KV_%s", bucket);
 
             char filter_subject[256];
@@ -3416,9 +3685,20 @@ class NATS {
             if (config == NULL || config->bucket == NULL) return -1;
             if (!connected) return -1;
 
+            // Escape user-supplied strings to prevent JSON injection
+            char escaped_bucket[256];
+            if (json_escape(config->bucket, escaped_bucket, sizeof(escaped_bucket)) < 0) {
+                ESP_LOGE(tag, "Failed to escape bucket name (too long)");
+                return -1;
+            }
+            char escaped_storage[64];
+            json_escape(config->storage ? config->storage : "file", escaped_storage, sizeof(escaped_storage));
+
             // Object store is a JetStream stream named OBJ_<bucket>
-            char stream_name[256];
-            snprintf(stream_name, sizeof(stream_name), "OBJ_%s", config->bucket);
+            // Buffer sized to hold prefix + max-length escaped bucket (which is
+            // already bounded at 256 by escaped_bucket above) without truncation.
+            char stream_name[1024];
+            snprintf(stream_name, sizeof(stream_name), "OBJ_%s", escaped_bucket);
 
             // Build stream configuration JSON
             char payload[1024];
@@ -3429,15 +3709,17 @@ class NATS {
                 "\"num_replicas\":%d,"
                 "\"discard\":\"new\"",
                 stream_name,
-                config->bucket,
-                config->bucket,
-                config->storage ? config->storage : "file",
+                escaped_bucket,
+                escaped_bucket,
+                escaped_storage,
                 config->replicas > 0 ? config->replicas : 1
             );
 
             if (config->description != NULL) {
+                char escaped_desc[512];
+                json_escape(config->description, escaped_desc, sizeof(escaped_desc));
                 len += snprintf(payload + len, sizeof(payload) - len,
-                    ",\"description\":\"%s\"", config->description);
+                    ",\"description\":\"%s\"", escaped_desc);
             }
 
             if (config->max_bytes > 0) {
@@ -3452,14 +3734,40 @@ class NATS {
 
             snprintf(payload + len, sizeof(payload) - len, "}");
 
-            // Use correct API endpoint with stream name in subject
-            char api_subject[512];
+            // Use correct API endpoint with stream name in subject.
+            // stream_name is bounded via preceding snprintf into a [1024] buffer
+            // with a 4-char prefix — practical max well under 1024 — but gcc's
+            // format-truncation heuristic can't prove it, so suppress locally.
+            char api_subject[1024];
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-truncation"
             snprintf(api_subject, sizeof(api_subject), "$JS.API.STREAM.CREATE.%s", stream_name);
+#pragma GCC diagnostic pop
 
             return request_with_timeout(api_subject, payload, response_cb, timeout_ms, on_timeout);
         }
 
-        // Put object in object store (complete upload in one call)
+        /**
+         * Put object in object store (complete upload in one call)
+         *
+         * @note Limitations vs. official NATS clients (nats.go, nats.js):
+         *  - SHA-256 digest is not computed (would require mbedtls SHA-256 on ESP32)
+         *  - Chunk subject is $O.<bucket>.C.<nuid> for all chunks (same as spec)
+         *  - Chunk ordering relies on JetStream sequence numbers
+         *  - Metadata format is compatible but does not include digest field
+         *  - For full cross-client compatibility, consider using obj_get_info()
+         *    to verify metadata before consuming objects written by this client
+         *
+         * @param bucket Bucket name
+         * @param name Object name
+         * @param data Object data
+         * @param data_len Data length in bytes
+         * @param description Optional description
+         * @param ack_cb Callback for metadata ACK
+         * @param on_timeout Timeout callback
+         * @param timeout_ms Timeout in milliseconds
+         * @return SID for metadata ACK subscription, or -1 on failure
+         */
         int obj_put(const char* bucket, const char* name, const uint8_t* data, size_t data_len,
                    const char* description, sub_cb ack_cb,
                    timeout_cb on_timeout = NULL, unsigned long timeout_ms = 5000) {
@@ -3483,7 +3791,7 @@ class NATS {
                 size_t chunk_len = (chunk_offset + CHUNK_SIZE > data_len) ?
                                    (data_len - chunk_offset) : CHUNK_SIZE;
 
-                char chunk_subject[256];
+                char chunk_subject[1024];
                 snprintf(chunk_subject, sizeof(chunk_subject),
                          "$O.%s.C.%s", bucket, nuid);
 
@@ -3491,8 +3799,25 @@ class NATS {
                 publish_binary(chunk_subject, data + chunk_offset, chunk_len);
             }
 
+            // Flush to ensure all chunks are sent before metadata
+            // This prevents metadata from arriving before chunk data
+            if (!flush(timeout_ms)) {
+                ESP_LOGE(tag, "Flush before metadata publish timed out - aborting to prevent corrupt object");
+                last_error_code = NATS_ERR_SOCKET_FAILED;
+                return -1;
+            }
+
+            // Escape user-supplied strings to prevent JSON injection
+            char escaped_name[256];
+            if (json_escape(name, escaped_name, sizeof(escaped_name)) < 0) {
+                ESP_LOGE(tag, "Failed to escape object name (too long)");
+                return -1;
+            }
+            char escaped_nuid[48];
+            json_escape(nuid, escaped_nuid, sizeof(escaped_nuid));
+
             // Publish metadata
-            char meta_subject[256];
+            char meta_subject[1024];
             snprintf(meta_subject, sizeof(meta_subject), "$O.%s.M.%s", bucket, name);
 
             char meta_payload[512];
@@ -3500,21 +3825,37 @@ class NATS {
                 "{\"name\":\"%s\","
                 "\"size\":%zu,"
                 "\"chunks\":%llu,"
-                "\"nuid\":\"%s\"",
-                name,
+                "\"nuid\":\"%s\","
+                "\"options\":{\"max_chunk_size\":%zu}",
+                escaped_name,
                 data_len,
                 (unsigned long long)num_chunks,
-                nuid
+                escaped_nuid,
+                CHUNK_SIZE
             );
+            if (len < 0 || (size_t)len >= sizeof(meta_payload)) {
+                ESP_LOGE(tag, "Object metadata too large for buffer");
+                return -1;
+            }
 
             if (description != NULL) {
+                char escaped_desc[256];
+                json_escape(description, escaped_desc, sizeof(escaped_desc));
                 len += snprintf(meta_payload + len, sizeof(meta_payload) - len,
-                    ",\"description\":\"%s\"", description);
+                    ",\"description\":\"%s\"", escaped_desc);
+                if (len < 0 || (size_t)len >= sizeof(meta_payload)) {
+                    ESP_LOGE(tag, "Object metadata too large for buffer (after description)");
+                    return -1;
+                }
             }
 
             // Add timestamp
             len += snprintf(meta_payload + len, sizeof(meta_payload) - len,
                 ",\"mtime\":%llu}", (unsigned long long)(NATSUtil::millis() * 1000000ULL));
+            if (len < 0 || (size_t)len >= sizeof(meta_payload)) {
+                ESP_LOGE(tag, "Object metadata too large for buffer (after mtime)");
+                return -1;
+            }
 
             return jetstream_publish(meta_subject, meta_payload, ack_cb, on_timeout, timeout_ms, NULL);
         }
@@ -3526,20 +3867,24 @@ class NATS {
             if (!connected) return -1;
 
             // Get the metadata message
-            char stream_name[256];
+            char stream_name[1024];
             snprintf(stream_name, sizeof(stream_name), "OBJ_%s", bucket);
 
-            char meta_subject[512];
+            char meta_subject[1024];
             int ret = snprintf(meta_subject, sizeof(meta_subject), "$O.%s.M.%s", bucket, name);
             if (ret >= (int)sizeof(meta_subject)) return -1;
+
+            // Escape subject for JSON payload to prevent injection
+            char escaped_meta_subject[512];
+            json_escape(meta_subject, escaped_meta_subject, sizeof(escaped_meta_subject));
 
             // Use direct get for low latency
             char payload[512];
             ret = snprintf(payload, sizeof(payload),
-                "{\"last_by_subj\":\"%s\"}", meta_subject);
+                "{\"last_by_subj\":\"%s\"}", escaped_meta_subject);
             if (ret >= (int)sizeof(payload)) return -1;
 
-            char api_subject[512];
+            char api_subject[1024];
             ret = snprintf(api_subject, sizeof(api_subject),
                      "$JS.API.STREAM.MSG.GET.%s", stream_name);
             if (ret >= (int)sizeof(api_subject)) return -1;
@@ -3547,22 +3892,38 @@ class NATS {
             return request_with_timeout(api_subject, payload, response_cb, timeout_ms, on_timeout);
         }
 
-        // Get object data (download)
-        int obj_get(const char* bucket, const char* name, sub_cb chunk_cb,
-                   timeout_cb on_timeout = NULL, unsigned long timeout_ms = 30000) {
-            if (bucket == NULL || name == NULL) return -1;
+        /**
+         * Watch for object chunk data in a bucket
+         *
+         * NOTE: This subscribes to ALL chunk subjects in the bucket.
+         * It does NOT download a specific object. For a full download,
+         * use obj_get_info() to get the NUID, then subscribe to
+         * $O.<bucket>.C.<nuid> and reassemble chunks by sequence.
+         *
+         * @param bucket Bucket name
+         * @param chunk_cb Callback for each chunk received
+         * @return Subscription ID, or -1 on failure
+         */
+        int obj_watch_chunks(const char* bucket, sub_cb chunk_cb) {
+            if (bucket == NULL) return -1;
             if (!connected) return -1;
 
-            // First get metadata to find NUID and chunk count
-            // In a real implementation, we'd parse the metadata response
-            // and then fetch each chunk. For this simplified version,
-            // we subscribe to the chunk pattern and let the callback handle assembly
-
-            char chunk_subject[256];
+            char chunk_subject[1024];
             snprintf(chunk_subject, sizeof(chunk_subject), "$O.%s.C.>", bucket);
 
-            // Subscribe to get chunks (caller must handle chunk assembly)
             return subscribe(chunk_subject, chunk_cb, NULL, 0);
+        }
+
+        /**
+         * @deprecated Use obj_watch_chunks() instead. This function does not
+         * actually download an object - it subscribes to all chunk subjects.
+         */
+        int obj_get(const char* bucket, const char* name, sub_cb chunk_cb,
+                   timeout_cb on_timeout = NULL, unsigned long timeout_ms = 30000) {
+            (void)name;  // Not used - subscribes to all chunks
+            (void)on_timeout;
+            (void)timeout_ms;
+            return obj_watch_chunks(bucket, chunk_cb);
         }
 
         // List objects in bucket
@@ -3571,7 +3932,7 @@ class NATS {
             if (bucket == NULL) return -1;
             if (!connected) return -1;
 
-            char stream_name[256];
+            char stream_name[1024];
             snprintf(stream_name, sizeof(stream_name), "OBJ_%s", bucket);
 
             // Get stream info which includes metadata subjects
@@ -3585,7 +3946,7 @@ class NATS {
             if (!connected) return -1;
 
             // Delete metadata message (chunks will be purged by retention policy)
-            char meta_subject[256];
+            char meta_subject[1024];
             snprintf(meta_subject, sizeof(meta_subject), "$O.%s.M.%s", bucket, name);
 
             // Publish delete marker with headers
@@ -3594,17 +3955,11 @@ class NATS {
             char* inbox = generate_inbox_subject();
             if (inbox == NULL) return -1;
 
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            Sub* sub = new Sub(ack_cb, 1, timeout_ms, on_timeout);
-            int sid;
-            if (free_sids.empty()) {
-                sid = subs.push_back(sub);
-            } else {
-                sid = free_sids.pop();
-                subs[sid] = sub;
+            int sid = sub_internal(inbox, ack_cb, NULL, 1, timeout_ms, on_timeout, false);
+            if (sid < 0) {
+                free(inbox);
+                return -1;
             }
-            send_fmt("SUB %s %d", inbox, sid);
-            xSemaphoreGiveRecursive(mutex);
 
             publish_with_headers(meta_subject, headers, "", inbox);
             free(inbox);
@@ -3648,11 +4003,15 @@ class NATS {
             if (stream_name == NULL || subject == NULL) return -1;
             if (!connected) return -1;
 
-            char api_subject[256];
+            char api_subject[1024];
             snprintf(api_subject, sizeof(api_subject), "$JS.API.DIRECT.GET.%s", stream_name);
 
+            // Escape subject for JSON payload to prevent injection
+            char escaped_subject[NATS_MAX_SUBJECT_LEN * 2 + 1];
+            json_escape(subject, escaped_subject, sizeof(escaped_subject));
+
             char payload[256];
-            snprintf(payload, sizeof(payload), "{\"last_by_subj\":\"%s\"}", subject);
+            snprintf(payload, sizeof(payload), "{\"last_by_subj\":\"%s\"}", escaped_subject);
 
             return request_with_timeout(api_subject, payload, response_cb, timeout_ms, on_timeout);
         }
@@ -3741,7 +4100,9 @@ class NATS {
                 // Handle transport-based connections (WebSocket)
                 if (transport != NULL) {
                     if (transport->has_data_available(10)) {
+                        if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                         recv();
+                        if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                     }
                     // Yield to prevent watchdog
                     vTaskDelay(pdMS_TO_TICKS(10));
@@ -3761,7 +4122,9 @@ class NATS {
                     FD_SET(fd_to_check, &rfds);
                     int ret = select(fd_to_check + 1, &rfds, NULL, NULL, &tv);
                     if (ret > 0 && FD_ISSET(fd_to_check, &rfds)) {
+                        if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                         recv();
+                        if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                     }
                 }
                 else {
@@ -3811,7 +4174,6 @@ class NATS {
             draining = false;
         }
 
-        int log_tick_count = 0;
         void process() {
             if (log_tick_count++ % 1000 == 0) {
                 //ESP_LOGI(tag, "(tick %d) Outstanding pings: %d, Reconnect attempts: %d", log_tick_count, outstanding_pings, reconnect_attempts);
@@ -3835,7 +4197,9 @@ class NATS {
             if (transport != NULL && transport->is_connected()) {
                 // Check for data using transport
                 if (transport->has_data_available(0)) {
+                    if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                     recv();
+                    if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                 }
 
                 // Check for request timeouts
@@ -3852,10 +4216,18 @@ class NATS {
                 xSemaphoreGiveRecursive(mutex);
 
                 for (size_t i = 0; i < timed_out_sids.size(); i++) {
-                    if (timeout_callbacks[i] != NULL) {
-                        timeout_callbacks[i]();
+                    // Re-check under mutex: response may have arrived since we collected timeouts
+                    xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+                    Sub* sub = (timed_out_sids[i] >= 0 && (size_t)timed_out_sids[i] < subs.size()) ? subs[timed_out_sids[i]] : NULL;
+                    bool still_timed_out = (sub != NULL && !sub->is_marked_for_deletion() && sub->timed_out());
+                    xSemaphoreGiveRecursive(mutex);
+
+                    if (still_timed_out) {
+                        if (timeout_callbacks[i] != NULL) {
+                            timeout_callbacks[i]();
+                        }
+                        unsubscribe(timed_out_sids[i]);
                     }
-                    unsubscribe(timed_out_sids[i]);
                 }
 
                 if (ping_timer.process())
@@ -3881,7 +4253,9 @@ class NATS {
                 FD_SET(fd_to_check, &rfds);
                 int ret = select(fd_to_check + 1, &rfds, NULL, NULL, &tv);
                 if (ret > 0 && FD_ISSET(fd_to_check, &rfds)) {
+                    if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                     recv();
+                    if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                 }
 
                 // Check for request timeouts
@@ -3900,17 +4274,28 @@ class NATS {
 
                 // Now process timeouts without holding the mutex
                 for (size_t i = 0; i < timed_out_sids.size(); i++) {
-                    if (timeout_callbacks[i] != NULL) {
-                        timeout_callbacks[i]();
+                    // Re-check under mutex: response may have arrived since we collected timeouts
+                    xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+                    Sub* sub = (timed_out_sids[i] >= 0 && (size_t)timed_out_sids[i] < subs.size()) ? subs[timed_out_sids[i]] : NULL;
+                    bool still_timed_out = (sub != NULL && !sub->is_marked_for_deletion() && sub->timed_out());
+                    xSemaphoreGiveRecursive(mutex);
+
+                    if (still_timed_out) {
+                        if (timeout_callbacks[i] != NULL) {
+                            timeout_callbacks[i]();
+                        }
+                        unsubscribe(timed_out_sids[i]);
                     }
-                    unsubscribe(timed_out_sids[i]);
                 }
 
                 if (ping_timer.process())
                     ping();
-            } else if (transport == NULL) {
-                // Only handle reconnection in legacy mode (no transport)
-                disconnect();
+            } else if (!connected || (transport != NULL && !transport->is_connected())) {
+                // Handle reconnection for both legacy and transport mode
+                if (connected) {
+                    // Transport dropped unexpectedly - force disconnect
+                    disconnect();
+                }
                 // Protect reconnect_attempts read with mutex
                 if (state_mutex != NULL) xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
                 int attempts = reconnect_attempts;

@@ -33,6 +33,7 @@
 #endif
 
 #include "espidf_nats.h"
+#include "relay/internal/nkey.h"
 #include <esp_log.h>
 #include "esp_timer.h"
 #include "esp_crt_bundle.h"
@@ -724,15 +725,45 @@ private:
         tls_config.enabled = false;
 #endif
 
-        nats_ = NATS::create_websocket_uri(RELAY_NATS_URL, nullptr, nullptr, &tls_config);
+        // Parse RELAY_NATS_URL into device-owned buffers. Upstream's
+        // create_websocket_uri stack-allocates hostname/path and stores
+        // those pointers in the client — they dangle after it returns.
+        if (parse_ws_url(RELAY_NATS_URL, ws_host_, sizeof(ws_host_),
+                         &ws_port_, ws_path_, sizeof(ws_path_), &ws_tls_) != 0) {
+            return RELAY_ERR_INVALID_CONFIG;
+        }
+#if RELAY_NATS_TLS
+        tls_config.enabled = ws_tls_;
+#endif
+        nats_ = NATS::create_websocket(ws_host_, ws_port_,
+                                        nullptr, nullptr,
+                                        ws_tls_ ? &tls_config : nullptr,
+                                        ws_path_);
         if (!nats_) {
             return RELAY_ERR_CONNECT_FAILED;
         }
 
+        // Derive NKey public key from the seed once; upstream needs it in CONNECT.
+        if (config_.secret == nullptr) return RELAY_ERR_INVALID_CONFIG;
+        uint8_t raw_seed[32];
+        uint8_t key_type;
+        if (NATSNKey::decode_seed(config_.secret, raw_seed, &key_type) != 0) {
+            return RELAY_ERR_INVALID_CONFIG;
+        }
+        uint8_t pk[32], sk[64];
+        NATSEd25519::seed_keypair(pk, sk, raw_seed);
+        memset(raw_seed, 0, sizeof(raw_seed));
+        memset(sk, 0, sizeof(sk));
+        if (NATSNKey::encode_public(pk, key_type, nkey_public_, sizeof(nkey_public_)) != 0) {
+            return RELAY_ERR_INVALID_CONFIG;
+        }
+
         nats_auth_config_t auth = {};
-        auth.type = NATS_AUTH_JWT_NKEY;
-        auth.jwt_nkey.jwt = config_.api_key;
-        auth.jwt_nkey.nkey_seed = config_.secret;
+        auth.method = NATS_AUTH_CREDENTIALS;
+        auth.jwt = config_.api_key;
+        auth.nkey_seed = config_.secret;
+        auth.nkey_public = nkey_public_;
+        auth.sign_fn = &RelayDevice::nkey_sign_cb;
         nats_->set_auth(&auth);
         nats_->max_outstanding_pings = RELAY_MAX_OUTSTANDING_PINGS;
 
@@ -751,6 +782,70 @@ private:
     relay_device_config_t config_;
     NATS* nats_;
     RelayTransport transport_;
+    char nkey_public_[64];
+    char ws_host_[128];
+    char ws_path_[128];
+    int  ws_port_ = 0;
+    bool ws_tls_  = false;
+
+    // Parse "ws[s]://host[:port][/path]" into caller-owned buffers.
+    // Returns 0 on success, -1 on malformed input.
+    static int parse_ws_url(const char* uri,
+                            char* host, size_t host_cap,
+                            int* port_out,
+                            char* path, size_t path_cap,
+                            bool* is_tls_out) {
+        if (uri == nullptr) return -1;
+        bool tls;
+        const char* p;
+        if (strncmp(uri, "wss://", 6) == 0) { tls = true;  p = uri + 6; }
+        else if (strncmp(uri, "ws://", 5) == 0) { tls = false; p = uri + 5; }
+        else return -1;
+
+        const char* colon = strchr(p, ':');
+        const char* slash = strchr(p, '/');
+        size_t host_len;
+        int port = tls ? 443 : 80;
+        if (colon != nullptr && (slash == nullptr || colon < slash)) {
+            host_len = colon - p;
+            port = atoi(colon + 1);
+        } else if (slash != nullptr) {
+            host_len = slash - p;
+        } else {
+            host_len = strlen(p);
+        }
+        if (host_len == 0 || host_len >= host_cap) return -1;
+        memcpy(host, p, host_len);
+        host[host_len] = '\0';
+
+        if (slash != nullptr) {
+            size_t path_len = strlen(slash);
+            if (path_len >= path_cap) return -1;
+            memcpy(path, slash, path_len + 1);
+        } else {
+            if (path_cap < 6) return -1;
+            memcpy(path, "/nats", 6);
+        }
+
+        *port_out = port;
+        *is_tls_out = tls;
+        return 0;
+    }
+
+    static bool nkey_sign_cb(const uint8_t* nonce, size_t nonce_len,
+                             uint8_t* signature, size_t* sig_len,
+                             const char* seed) {
+        uint8_t raw_seed[32];
+        uint8_t key_type;
+        if (NATSNKey::decode_seed(seed, raw_seed, &key_type) != 0) return false;
+        uint8_t pk[32], sk[64];
+        NATSEd25519::seed_keypair(pk, sk, raw_seed);
+        NATSEd25519::sign_detached(signature, nonce, nonce_len, sk);
+        memset(raw_seed, 0, sizeof(raw_seed));
+        memset(sk, 0, sizeof(sk));
+        if (sig_len) *sig_len = 64;
+        return true;
+    }
 
     static RelayDevice* s_device_;
 
