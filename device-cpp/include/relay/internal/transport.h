@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -35,6 +36,8 @@ public:
         publisher_task_handle_(nullptr),
         publisher_running_(false),
         publisher_accepting_(false),
+        process_task_handle_(nullptr),
+        process_running_(false),
         on_reconnect_handler_(nullptr),
         on_reconnect_user_data_(nullptr) {
         memset(org_id_, 0, sizeof(org_id_));
@@ -105,6 +108,15 @@ public:
                 return pub_err;
             }
         }
+        if (!process_running_) {
+            relay_err_t proc_err = process_start();
+            if (proc_err != RELAY_OK) {
+                RELAY_LOGE(RELAY_LOG_TAG, "Process task failed to start");
+                publisher_stop();
+                nats_->disconnect();
+                return proc_err;
+            }
+        }
 
         connected_ = true;
         has_connected_once_ = true;
@@ -131,6 +143,7 @@ public:
         // Tear down the publisher task before closing NATS so the task
         // can exit cleanly (it might be mid-publish).
         publisher_stop();
+        process_stop();
 
         if (nats_) {
             nats_->disconnect();
@@ -148,7 +161,8 @@ public:
             nats_->process();
 
             // Poll the actual transport state
-            bool nats_connected = nats_->connected && nats_->is_transport_connected();
+            NatsTransport* t = nats_->get_transport();
+            bool nats_connected = nats_->connected && (t == nullptr || t->is_connected());
 
             if (!nats_connected && connected_) {
                 // Just lost connection
@@ -523,6 +537,57 @@ private:
         vTaskDelete(nullptr);  // self-delete; clear of handle done in stop()
     }
 
+    // The SDK owns the receive/dispatch cadence. Without this task, every
+    // ack and timeout is bottlenecked on however often user code calls
+    // process() — slow user loops cause acks to back up server-side until
+    // the WS write buffer stalls and the connection drops.
+    relay_err_t process_start() {
+        if (process_running_) return RELAY_OK;
+        process_running_ = true;
+        BaseType_t ok = xTaskCreate(
+            &RelayTransport::process_task_entry,
+            "relay_process",
+            RELAY_PROCESS_TASK_STACK_SIZE,
+            this,
+            RELAY_PROCESS_TASK_PRIORITY,
+            &process_task_handle_);
+        if (ok != pdPASS) {
+            process_running_ = false;
+            return RELAY_ERR_INTERNAL;
+        }
+        return RELAY_OK;
+    }
+
+    void process_stop() {
+        if (!process_running_) return;
+        process_running_ = false;
+        const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(500);
+        while (process_task_handle_ != nullptr && eTaskGetState(process_task_handle_) != eDeleted) {
+            if (xTaskGetTickCount() >= deadline) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (process_task_handle_) {
+            vTaskDelete(process_task_handle_);
+            process_task_handle_ = nullptr;
+        }
+    }
+
+    static void process_task_entry(void* arg) {
+        static_cast<RelayTransport*>(arg)->process_task_loop();
+        vTaskDelete(nullptr);
+    }
+
+    void process_task_loop() {
+        const TickType_t period = pdMS_TO_TICKS(RELAY_PROCESS_INTERVAL_MS);
+        while (process_running_) {
+            // Reuse the existing public process() — it already does
+            // nats_->process() + reconnect/state-transition handling.
+            // User code can still call process() too; it's idempotent.
+            process();
+            vTaskDelay(period);
+        }
+    }
+
     void publisher_task_loop() {
         const TickType_t peek_timeout = pdMS_TO_TICKS(100);
 
@@ -617,6 +682,8 @@ private:
     relay::internal::PayloadPool publisher_pool_;
     volatile bool      publisher_running_;
     volatile bool      publisher_accepting_;
+    TaskHandle_t       process_task_handle_;
+    volatile bool      process_running_;
 
     // Internal reconnect hook (RelayDevice → CommandManager/RpcManager rebind)
     reconnect_handler_t on_reconnect_handler_;

@@ -44,10 +44,8 @@
 #include "espidf_nats/config.h"
 #include "espidf_nats/util.h"
 #include "espidf_nats/types.h"
-#include "espidf_nats/auth.h"
-#include "espidf_nats/ed25519.h"
-#include "espidf_nats/nkey.h"
 #include "espidf_nats/subscription.h"
 #include "espidf_nats/nats_client.h"
+#include "espidf_nats/parsers.h"
 
 #endif // ESPIDF_NATS_H

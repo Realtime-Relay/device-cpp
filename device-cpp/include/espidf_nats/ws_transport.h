@@ -144,13 +144,18 @@ public:
         // Configure WebSocket client
         esp_websocket_client_config_t ws_cfg = {};
         ws_cfg.uri = uri;
-        // Note: Don't set subprotocol - NATS server may not require it
-        // ws_cfg.subprotocol = config->ws_subprotocol ? config->ws_subprotocol : NATS_WEBSOCKET_SUBPROTOCOL;
+        // Set NATS subprotocol per spec (configurable, default "nats")
+        ws_cfg.subprotocol = config->ws_subprotocol ? config->ws_subprotocol : NATS_WEBSOCKET_SUBPROTOCOL;
         ws_cfg.disable_auto_reconnect = true;  // We handle reconnection in NATS client
         ws_cfg.reconnect_timeout_ms = NATS_WEBSOCKET_RECONNECT_TIMEOUT;
-        ws_cfg.network_timeout_ms = 30000;  // 30s for TLS handshake on ESP32
         ws_cfg.buffer_size = 4096;  // Ensure buffer is large enough for NATS INFO
         ws_cfg.task_stack = 6144;   // Adequate stack for WebSocket task
+        // Without these, esp_websocket_client uses 10s defaults that warn at
+        // startup ("network_timeout_ms is not set ... using default 10000")
+        // and produce premature WS-layer disconnects on busy links.
+        ws_cfg.network_timeout_ms = 60000;     // 60s socket I/O timeout
+        ws_cfg.ping_interval_sec = 30;         // WS-level ping every 30s
+        ws_cfg.pingpong_timeout_sec = 60;      // wait 60s for pong before disconnect
 
         ESP_LOGI(TAG, "WebSocket config: uri=%s", uri);
 
@@ -198,6 +203,10 @@ public:
         }
 
         // Reset connection state
+        // Drain any stale semaphore token from previous connect attempts
+        if (connect_sem != NULL) {
+            xSemaphoreTake(connect_sem, 0);  // Non-blocking drain
+        }
         ws_connected = false;
         connect_result = false;
 
@@ -246,23 +255,30 @@ public:
     }
 
     void disconnect() override {
+        // Capture client handle and clear it under mutex
+        esp_websocket_client_handle_t client_to_destroy = NULL;
+        NATSUtil::RingBuffer* buffer_to_delete = NULL;
+
         if (state_mutex != NULL) xSemaphoreTake(state_mutex, portMAX_DELAY);
 
         ws_connected = false;
-
-        if (client != NULL) {
-            esp_websocket_client_stop(client);
-            esp_websocket_client_destroy(client);
-            client = NULL;
-        }
-
-        if (rx_buffer != NULL) {
-            rx_buffer->clear();
-            delete rx_buffer;
-            rx_buffer = NULL;
-        }
+        client_to_destroy = client;
+        client = NULL;
+        buffer_to_delete = rx_buffer;
+        rx_buffer = NULL;
 
         if (state_mutex != NULL) xSemaphoreGive(state_mutex);
+
+        // Destroy outside mutex to prevent deadlock with event handler
+        if (client_to_destroy != NULL) {
+            esp_websocket_client_stop(client_to_destroy);
+            esp_websocket_client_destroy(client_to_destroy);
+        }
+
+        if (buffer_to_delete != NULL) {
+            buffer_to_delete->clear();
+            delete buffer_to_delete;
+        }
 
         state = TRANSPORT_DISCONNECTED;
     }
@@ -286,8 +302,10 @@ public:
             return -1;
         }
 
-        // Send as binary frame (supports both text and binary payloads in NATS protocol)
-        int ret = esp_websocket_client_send_bin(client, data, len, portMAX_DELAY);
+        // NATS-over-WebSocket spec mandates binary frames; text frames
+        // are constrained to valid UTF-8 by RFC 6455 and would reject
+        // any non-text payload (msgpack, protobuf, etc.).
+        int ret = esp_websocket_client_send_bin(client, data, len, pdMS_TO_TICKS(NATS_WEBSOCKET_SEND_TIMEOUT_MS));
         if (ret < 0) {
             ESP_LOGE(TAG, "WebSocket send failed: %d", ret);
             last_error = NATS_ERR_WEBSOCKET_SEND_FAILED;
@@ -570,13 +588,19 @@ private:
     }
 
     void handle_data(esp_websocket_event_data_t* data) {
-        if (data == NULL || rx_buffer == NULL) return;
-
-        // Handle all data frames (op_code 1 = text, 2 = binary)
-        // NATS protocol uses text frames
+        if (data == NULL) return;
+        // Only buffer continuation (0), text (1), and binary (2) frames
+        if (!(data->op_code == 0 || data->op_code == 1 || data->op_code == 2)) {
+            ESP_LOGD(TAG, "Ignoring WebSocket frame op_code=%d", data->op_code);
+            return;
+        }
         if (data->data_len > 0 && data->data_ptr != NULL) {
-            ESP_LOGD(TAG, "WS received %d bytes", data->data_len);
-            rx_buffer->write((const uint8_t*)data->data_ptr, data->data_len);
+            if (state_mutex != NULL) xSemaphoreTake(state_mutex, portMAX_DELAY);
+            if (rx_buffer != NULL) {
+                ESP_LOGD(TAG, "WS received %d bytes", data->data_len);
+                rx_buffer->write((const uint8_t*)data->data_ptr, data->data_len);
+            }
+            if (state_mutex != NULL) xSemaphoreGive(state_mutex);
         }
     }
 

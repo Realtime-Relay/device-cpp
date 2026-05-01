@@ -18,6 +18,18 @@
 #include <stdint.h>
 #include <mbedtls/md.h>
 
+// lwip's <ctype.h> (pulled transitively via espidf_nats -> lwip/sockets.h)
+// #defines short names like _X, _L, _S as ctype masks, which collide with
+// the TweetNaCl-style identifiers below. Undef them in this TU.
+#undef _U
+#undef _L
+#undef _N
+#undef _S
+#undef _P
+#undef _C
+#undef _X
+#undef _B
+
 namespace NATSEd25519 {
 
 // Field element: 16 limbs of int64_t (TweetNaCl representation)
