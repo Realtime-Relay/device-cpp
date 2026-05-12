@@ -26,12 +26,12 @@ static const char* TAG = "relay-example";
 // Configuration
 // ============================================================================
 
-#define WIFI_SSID      "Starlink Enhanced"
-#define WIFI_PASS      "***REMOVED_WIFI_PASS***"
+#define WIFI_SSID      ""
+#define WIFI_PASS      ""
 
 static const relay_device_config_t device_config = {
-    .api_key = "***REMOVED_JWT***",
-    .secret  = "***REMOVED_NKEY***",
+    .api_key = "",
+    .secret  = "",
     .mode      = RELAY_MODE_PRODUCTION
 };
 
