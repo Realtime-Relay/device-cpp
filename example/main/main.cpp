@@ -26,13 +26,21 @@ static const char* TAG = "relay-example";
 // Configuration
 // ============================================================================
 
-#define WIFI_SSID      ""
-#define WIFI_PASS      ""
+#define WIFI_SSID  ""
+#define WIFI_PASS  ""
 
-static const relay_device_config_t device_config = {
+// Reconnect-churn test toggle. Forces periodic WiFi drops so the SDK's
+// reconnect path — the code the stack / use-after-free / publisher-stranding
+// fixes touch — actually runs on the bench. The main loop below already calls
+// device->process() (a second driver alongside the SDK's relay_process task),
+// so with CHAOS_TEST on this also exercises the process() concurrency fix.
+// Set to 0 for normal operation.
+#define CHAOS_TEST 1
+
+static const relay_device_config_t k_device_config = {
     .api_key = "",
     .secret  = "",
-    .mode      = RELAY_MODE_PRODUCTION
+    .mode    = RELAY_MODE_PRODUCTION,
 };
 
 // ============================================================================
@@ -93,7 +101,7 @@ static void wifi_init(void) {
 
 static void device_task(void* params) {
     // Heap-allocate: RelayDevice contains large static buffers
-    RelayDevice* device = new RelayDevice(device_config);
+    RelayDevice* device = new RelayDevice(k_device_config);
 
     // --- Connection status ---
     device->connection.on_status([](relay_connection_status_t status) {
@@ -196,27 +204,12 @@ static void device_task(void* params) {
         // queue full mid-batch) shows up per-metric instead of dropping
         // the whole sample window.
         if (counter % 100 == 0) {
-            // Simulated readings — replace with actual sensor reads.
-            float volt    = 220.0f + (float)(esp_random() % 100) / 10.0f;   // 220.0–229.9 V
-            float current = 5.0f   + (float)(esp_random() % 200) / 100.0f;  // 5.00–6.99 A
-            float power   = volt * current;                                 // VA approx
-
-            struct {
-                const char* name;
-                float       value;
-            } metrics[] = {
-                { "volt",    volt    },
-                { "current", current },
-                { "power",   power   },
-            };
-
-            for (size_t i = 0; i < sizeof(metrics) / sizeof(metrics[0]); i++) {
-                relay_err_t err = device->telemetry.publish_number(metrics[i].name, metrics[i].value);
-                if (err == RELAY_OK)
-                    ESP_LOGI(TAG, "Telemetry queued: %s=%.2f", metrics[i].name, metrics[i].value);
-                else
-                    ESP_LOGE(TAG, "Telemetry queue failed (%s): %d", metrics[i].name, err);
-            }
+            float temperature = 20.0f + (float)(esp_random() % 100) / 10.0f;  // 20.0–29.9
+            relay_err_t err = device->telemetry.publish_number("temperature", temperature);
+            if (err == RELAY_OK)
+                ESP_LOGI(TAG, "Telemetry queued: temperature=%.2f", temperature);
+            else
+                ESP_LOGE(TAG, "Telemetry queue failed (temperature): %d", err);
         }
 #endif
 
@@ -237,8 +230,21 @@ static void device_task(void* params) {
 #if RELAY_ENABLE_LOG
         // Periodic mixed-level logs — flushes every 5s or 15 entries.
         if (counter % 200 == 0) {
-            device->log.info("heartbeat tick=%d heap=%u",
-                             counter, (unsigned)esp_get_free_heap_size());
+            // Watch these across the chaos churn:
+            //  - heap / min_heap flat -> no leak across reconnects
+            //  - relay_process_stack_free stays well above 0 -> the 16 KB
+            //    stack holds the TLS handshake (no mcause=27 overflow)
+            TaskHandle_t proc = xTaskGetHandle("relay_process");
+            wifi_ap_record_t ap;
+            // rssi in dBm when associated; 0 means "not associated right now"
+            // (real RSSI is always negative) — handy during cage drops.
+            int rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
+            device->log.info("heartbeat tick=%d heap=%u min_heap=%u relay_process_stack_free=%u rssi=%d",
+                             counter,
+                             (unsigned)esp_get_free_heap_size(),
+                             (unsigned)esp_get_minimum_free_heap_size(),
+                             proc ? (unsigned)uxTaskGetStackHighWaterMark(proc) : 0u,
+                             rssi);
         }
         if (counter % 700 == 0 && counter > 0) {
             device->log.warn("disk usage above threshold (%d%%)",
@@ -261,6 +267,19 @@ static void device_task(void* params) {
     }
 }
 
+#if CHAOS_TEST
+// Forces a WiFi drop every 45s. wifi_event_handler re-associates automatically,
+// which drives the SDK through disconnect -> reconnect (and the TLS handshake
+// on the relay_process task) over and over — exercising all three fixes.
+static void chaos_task(void* params) {
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(45000));
+        ESP_LOGW(TAG, "[CHAOS] forcing WiFi drop to exercise reconnect path");
+        esp_wifi_disconnect();
+    }
+}
+#endif
+
 extern "C" void app_main(void) {
     ESP_LOGI(TAG, "Relay Device SDK Example");
 
@@ -274,4 +293,8 @@ extern "C" void app_main(void) {
     wifi_init();
 
     xTaskCreate(device_task, "device_task", 16384, NULL, 5, NULL);
+
+#if CHAOS_TEST
+    xTaskCreate(chaos_task, "chaos", 3072, NULL, 3, NULL);
+#endif
 }

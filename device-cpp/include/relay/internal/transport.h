@@ -38,6 +38,7 @@ public:
         publisher_accepting_(false),
         process_task_handle_(nullptr),
         process_running_(false),
+        process_mutex_(nullptr),
         on_reconnect_handler_(nullptr),
         on_reconnect_user_data_(nullptr) {
         memset(org_id_, 0, sizeof(org_id_));
@@ -157,6 +158,14 @@ public:
     }
 
     void process() {
+        // Serialize with any other task that also drives process(). process()
+        // can delete/recreate nats_ (reconnect path); a concurrent process()
+        // on the old nats_ is a use-after-free. try-take so a second caller
+        // simply skips this tick rather than racing.
+        if (process_mutex_ && xSemaphoreTake(process_mutex_, 0) != pdTRUE) {
+            return;
+        }
+
         if (nats_) {
             nats_->process();
 
@@ -188,6 +197,25 @@ public:
                 // Reconnected (detected via transport)
                 on_reconnected_();
             }
+
+            // Defensive: keep the publisher gate (BIT_CONNECTED) in lockstep
+            // with connected_. The publisher task blocks on this bit, so any
+            // desync between it and the real connection state would strand all
+            // telemetry/log/event publishing while the link is actually up
+            // (RPC replies use a direct send path and would still work — the
+            // exact "RPC works but nothing else publishes" symptom). Forcing
+            // the invariant every tick makes that stranding impossible.
+            if (publisher_events_) {
+                if (connected_) {
+                    xEventGroupSetBits(publisher_events_, BIT_CONNECTED);
+                } else {
+                    xEventGroupClearBits(publisher_events_, BIT_CONNECTED);
+                }
+            }
+        }
+
+        if (process_mutex_) {
+            xSemaphoreGive(process_mutex_);
         }
     }
 
@@ -543,6 +571,7 @@ private:
     // the WS write buffer stalls and the connection drops.
     relay_err_t process_start() {
         if (process_running_) return RELAY_OK;
+        if (!process_mutex_) process_mutex_ = xSemaphoreCreateMutex();
         process_running_ = true;
         BaseType_t ok = xTaskCreate(
             &RelayTransport::process_task_entry,
@@ -684,6 +713,10 @@ private:
     volatile bool      publisher_accepting_;
     TaskHandle_t       process_task_handle_;
     volatile bool      process_running_;
+    // Serializes process() so it is safe to drive from more than one task:
+    // process() can delete/recreate nats_ via the reconnect path, and a
+    // concurrent process() on the old nats_ would be a use-after-free.
+    SemaphoreHandle_t  process_mutex_;
 
     // Internal reconnect hook (RelayDevice → CommandManager/RpcManager rebind)
     reconnect_handler_t on_reconnect_handler_;

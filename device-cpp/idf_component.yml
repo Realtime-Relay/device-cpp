@@ -1,4 +1,4 @@
-version: 0.1.6
+version: 0.1.7
 description: RelayX C++ Device SDK for ESP32
 license: Apache-2.0
 url: https://github.com/Realtime-Relay/device-cpp

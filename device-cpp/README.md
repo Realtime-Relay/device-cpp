@@ -58,10 +58,9 @@ device->command.listen("reboot", [](const cJSON* data) {
     esp_restart();
 });
 
-// Main loop
 while (true) {
-    device->process();
-    vTaskDelay(pdMS_TO_TICKS(10));
+    // your application logic here
+    vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
 device->disconnect();
@@ -103,10 +102,9 @@ if (err != RELAY_OK) {
     // Handle error
 }
 
-// Must be called in a loop - pumps NATS, fires callbacks, handles reconnect
 while (true) {
-    device->process();
-    vTaskDelay(pdMS_TO_TICKS(10));
+    // your application logic here
+    vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
 device->disconnect();
@@ -307,11 +305,13 @@ All SDK operations return `relay_err_t` error codes. No C++ exceptions.
 
 A dedicated background task (`relay_publisher`) drains the queue and issues JetStream publishes. While offline, the task blocks on a connection event group; entries accumulate in the queue and flush automatically once the link comes back.
 
+A second internal task (`relay_process`) owns the receive/dispatch cadence — pumping NATS, firing your callbacks, and handling reconnects. This is why you never call `process()` yourself; the SDK runs its own loop.
+
 The shared queue is sized by `RELAY_PUBLISH_QUEUE_SIZE` (default 64 entries) with each slot up to `RELAY_PUBLISH_PAYLOAD_SIZE` bytes (default 512). When both fill, the default behavior is **drop-oldest** — the queue head is evicted to make room for the new entry, and the call returns `RELAY_OK`. Set `RELAY_PUBLISH_BACKPRESSURE=1` to switch to **drop-newest**, where new calls return `RELAY_ERR_BUFFER_FULL` when full and the existing queue is preserved.
 
 Failed publishes are retried up to `RELAY_PUBLISH_RETRY_COUNT` times (default 3) with backoff 100/500/2000 ms. On `device->disconnect()` the SDK waits up to `RELAY_PUBLISH_DRAIN_TIMEOUT_MS` (default 2000 ms) for the queue to empty before tearing down.
 
-The publisher infrastructure (queue, payload pool, task stack, sync primitives) costs roughly 44 KB of heap and is allocated once on the first successful `connect()`. It is reused across reconnects, so any backlog accumulated while offline is preserved.
+The publisher infrastructure (queue, payload pool, task stack, sync primitives) costs roughly 48 KB of heap and is allocated once on the first successful `connect()`. It is reused across reconnects, so any backlog accumulated while offline is preserved. The `relay_process` task adds a separate ~16 KB stack (sized for the mbedTLS handshake — see Compile-Time Configuration).
 
 `publish_async` is safe to call from any FreeRTOS task. It is **not** safe to call from an ISR.
 
@@ -333,7 +333,15 @@ Override any default before including `relay/device.h`:
 #define RELAY_PUBLISH_BACKPRESSURE 1      // 0=drop oldest (default), 1=drop newest
 #define RELAY_PUBLISH_RETRY_COUNT 5       // Per-publish retry attempts (default 3)
 #define RELAY_RECONNECT_INTERVAL_MS 5000  // Reconnect attempt interval (default 3000)
+#define RELAY_PROCESS_TASK_STACK_SIZE 16384  // relay_process task stack (default 16384)
+#define RELAY_PUBLISH_TASK_STACK_SIZE 8192   // relay_publisher task stack (default 8192)
 ```
+
+> **TLS task stacks:** `relay_process` runs the full mbedTLS handshake on every
+> (re)connect, which is stack-heavy. The defaults (16384 / 8192) are sized for
+> TLS — the older 4096 default overflows under load (a hardware "Stack
+> protection fault" / `mcause 27` on RISC-V targets). Only lower these if you've
+> measured headroom with `uxTaskGetStackHighWaterMark`.
 
 Disable subsystems you don't need to save RAM:
 

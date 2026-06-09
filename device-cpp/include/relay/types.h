@@ -48,7 +48,8 @@
 #define RELAY_PUBLISH_PAYLOAD_SIZE RELAY_MAX_PAYLOAD_SIZE
 #endif
 #ifndef RELAY_PUBLISH_TASK_STACK_SIZE
-#define RELAY_PUBLISH_TASK_STACK_SIZE 4096
+// The publisher task runs mbedTLS record writes; 4096 overflows under TLS.
+#define RELAY_PUBLISH_TASK_STACK_SIZE 8192
 #endif
 #ifndef RELAY_PUBLISH_TASK_PRIORITY
 #define RELAY_PUBLISH_TASK_PRIORITY 1
@@ -57,7 +58,10 @@
 #define RELAY_PUBLISH_DRAIN_TIMEOUT_MS 2000
 #endif
 #ifndef RELAY_PROCESS_TASK_STACK_SIZE
-#define RELAY_PROCESS_TASK_STACK_SIZE 4096
+// The process task runs the full mbedTLS handshake during reconnects, which is
+// stack-heavy. 4096/8192 overflow ("Stack protection fault" / mcause 27 on
+// RISC-V) under TLS; 16384 holds the handshake with comfortable margin.
+#define RELAY_PROCESS_TASK_STACK_SIZE 16384
 #endif
 #ifndef RELAY_PROCESS_TASK_PRIORITY
 #define RELAY_PROCESS_TASK_PRIORITY 5
