@@ -31,6 +31,9 @@
 #if RELAY_ENABLE_LOG
 #include "relay/log.h"
 #endif
+#if RELAY_ENABLE_OTA
+#include "relay/ota.h"
+#endif
 
 #include "espidf_nats.h"
 #include "relay/internal/nkey.h"
@@ -599,6 +602,11 @@ inline relay_err_t ConfigManager::set(const cJSON* data, relay_config_set_cb_t c
 }
 #endif
 
+// --- OTAManager (large; implemented in its own engine header) ---
+#if RELAY_ENABLE_OTA
+#include "relay/internal/ota_engine.h"
+#endif
+
 // ============================================================================
 // RelayDevice - Main class
 // ============================================================================
@@ -627,6 +635,9 @@ public:
 #endif
 #if RELAY_ENABLE_LOG
     LogManager log;
+#endif
+#if RELAY_ENABLE_OTA
+    OTAManager ota;
 #endif
 
     RelayDevice(const relay_device_config_t& config)
@@ -664,6 +675,9 @@ public:
 #endif
         )
 #endif
+#if RELAY_ENABLE_OTA
+        , ota(&transport_)
+#endif
         , config_(config)
         , nats_(nullptr)
         , transport_()
@@ -693,7 +707,14 @@ public:
         time.init();
 #endif
 
-        return transport_.connect(config_);
+        relay_err_t cerr = transport_.connect(config_);
+#if RELAY_ENABLE_OTA
+        // Start OTA only once connected: subscribes firmware_update, runs the
+        // boot sequence (post-install verify / rollback report), fetches the
+        // HTTP token, and arms the first poll.
+        if (cerr == RELAY_OK) ota.start(config_.api_key);
+#endif
+        return cerr;
     }
 
     relay_err_t reconnect() {
@@ -776,6 +797,9 @@ public:
         transport_.process();
         // Logs/telemetry/events are drained by the transport's publisher
         // task — no per-subsystem tick required.
+#if RELAY_ENABLE_OTA
+        ota.tick();   // OTA discovery: poll timer + reconcile flag
+#endif
     }
 
 private:
@@ -862,6 +886,9 @@ private:
 #endif
 #if RELAY_ENABLE_RPC
         self->rpc.rebind_all();
+#endif
+#if RELAY_ENABLE_OTA
+        self->ota.rebind_all();
 #endif
     }
 

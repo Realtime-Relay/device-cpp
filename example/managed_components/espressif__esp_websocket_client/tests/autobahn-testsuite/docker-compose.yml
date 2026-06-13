@@ -2,7 +2,7 @@ services:
   fuzzing-server:
     image: crossbario/autobahn-testsuite:latest
     container_name: ws-fuzzing-server
-    platform: linux/amd64      # <— enforce amd64, use QEMU on Apple Silicon
+    platform: linux/amd64 # <— enforce amd64, use QEMU on Apple Silicon
     ports:
       - "9001:9001"
       - "8080:8080"

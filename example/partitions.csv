@@ -1,0 +1,20 @@
+# OTA partition table — Seeed XIAO ESP32-C6 (4 MB flash).
+# Two app slots (ota_0 / ota_1) + otadata, so the SDK can stream a new image
+# into the inactive slot and the bootloader can A/B + roll back.
+#
+# Layout (4 MB = 0x400000):
+#   bootloader        0x0000   (implicit)
+#   partition table   0x8000   (implicit)
+#   nvs               0x9000   24K   device creds + OTA pend/dl records
+#   otadata           0xf000    8K   which slot boots (A/B state)
+#   phy_init          0x11000   4K
+#   ota_0             0x20000  ~1.86M  app slot A (64K-aligned)
+#   ota_1             0x1f0000 ~1.86M  app slot B
+#   (~256K free tail)
+#
+# Name,     Type, SubType, Offset,    Size,      Flags
+nvs,        data, nvs,     0x9000,    0x6000,
+otadata,    data, ota,     0xf000,    0x2000,
+phy_init,   data, phy,     0x11000,   0x1000,
+ota_0,      app,  ota_0,   0x20000,   0x1D0000,
+ota_1,      app,  ota_1,   0x1F0000,  0x1D0000,

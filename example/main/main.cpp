@@ -1,8 +1,25 @@
 /**
- * Relay Device SDK Example - ESP32
+ * Relay Device SDK — OTA-only example (ESP32).
  *
- * Demonstrates all subsystems: connection, telemetry, events, commands,
- * RPC, and config using the RelayDevice high-level API.
+ * Demonstrates firmware OTA end to end: register the four lifecycle hooks,
+ * connect, and let the SDK drive discovery (immediate push + authoritative
+ * job.poll) and the download. The user owns only the install decisions, via
+ * the hooks:
+ *
+ *   on_download     -> whether/where to download (and quiesce app if needed)
+ *   on_pre_install  -> last gate before reboot (stop work, flush state)
+ *   on_install      -> apply the staged image (default: set boot + reboot)
+ *   on_post_install -> health check on the NEW image's first boot
+ *                      (true = commit, false = roll back)
+ *
+ * Prerequisites (set in sdkconfig.defaults):
+ *   - Two-OTA partition table: ota_0 / ota_1 / otadata
+ *   - Bootloader app rollback: CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+ *     (so a crash-looping new image is auto-reverted by the bootloader)
+ *
+ * Dedup is driven by the running app version (esp_app_desc_t.version) — set it
+ * via the project version so the engine's "already on this firmware" check
+ * works. The version is shown in the boot logs.
  */
 
 #include <string.h>
@@ -14,32 +31,35 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "driver/gpio.h"
+#include "esp_app_desc.h"     // esp_app_get_description() -> running version
+#include "esp_ota_ops.h"      // esp_ota_get_running_partition() -> A/B slot
+
+// OTA-only build: enable OTA, disable every other subsystem. These MUST be
+// defined before including relay/device.h — they gate the header includes.
+#define RELAY_ENABLE_OTA        1
+#define RELAY_ENABLE_TELEMETRY  0
+#define RELAY_ENABLE_EVENT      0
+#define RELAY_ENABLE_COMMAND    0
+#define RELAY_ENABLE_RPC        0
+#define RELAY_ENABLE_CONFIG     0
+#define RELAY_ENABLE_LOG        0
+#define RELAY_ENABLE_TIME       0   // only needed for the maintenance_window apply mode
 
 #include "relay/device.h"
-#include "cJSON.h"
 
-static const char* TAG = "relay-example";
-
-#define RELAY_ENABLE_TELEMETRY 1
+static const char* TAG = "relay-ota-example";
 
 // ============================================================================
 // Configuration
 // ============================================================================
 
-#define WIFI_SSID  ""
-#define WIFI_PASS  ""
-
-// Reconnect-churn test toggle. Forces periodic WiFi drops so the SDK's
-// reconnect path — the code the stack / use-after-free / publisher-stranding
-// fixes touch — actually runs on the bench. The main loop below already calls
-// device->process() (a second driver alongside the SDK's relay_process task),
-// so with CHAOS_TEST on this also exercises the process() concurrency fix.
-// Set to 0 for normal operation.
-#define CHAOS_TEST 1
+#define WIFI_SSID  "Starlink Enhanced"
+#define WIFI_PASS  "preetham.1964"
 
 static const relay_device_config_t k_device_config = {
-    .api_key = "",
-    .secret  = "",
+    .api_key = "eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJhdWQiOiJOQVRTIiwibmFtZSI6IjZhMmQ4YWEwYzgxZDcxNzg5YWVkNjQ1YyIsInN1YiI6IlVBSUpMSjZRNEdGUURFWk9JNTZNVkc1TTc0U0tKV1pZQk5IV0FJS0tNN082QlROTFdTWDdWREE1IiwibmF0cyI6eyJkYXRhIjotMSwicGF5bG9hZCI6LTEsInN1YnMiOi0xLCJwdWIiOnsiZGVueSI6WyI-Il19LCJzdWIiOnsiZGVueSI6WyI-Il19LCJvcmdfZGF0YSI6eyJvcmdfaWQiOiI2OWYyNDc1YTFjZjViYTA1YmI4ZGM5YWYiLCJ2YWxpZGl0eV9rZXkiOiI5YTlhNmYyNy03ZjZkLTQ2MjctYTU0MS00YjExNTE1NjFhN2IiLCJyb2xlIjoiREVWSUNFIiwiYXBpX2tleV9pZCI6IjZhMmQ4YWEwYzgxZDcxNzg5YWVkNjQ1YyIsImVudiI6InByb2R1Y3Rpb24iLCJpZGVudCI6InMtNCJ9LCJpc3N1ZXJfYWNjb3VudCI6IkFCU0o0RUpMSEUzRDZRT0pONFNWR0M3UUNQN0RCU0hITkJOM09PNVA1SVA1UU9KTEpJN05YT0VWIiwidHlwZSI6InVzZXIiLCJ2ZXJzaW9uIjoyfSwiaXNzIjoiQUJTSjRFSkxIRTNENlFPSk40U1ZHQzdRQ1A3REJTSEhOQk4zT081UDVJUDVRT0pMSkk3TlhPRVYiLCJpYXQiOjE3ODEzNjk1MDUsImp0aSI6InJ1Z21MUm92dnA0aGtTOFQ0YVJPZHJYeC9zWUY4RCtPcnBPK052UGtKWkcrQjVQdVNZdkljWWNoU2tIQTRvbVR0aG9PR090cmlDaE4wN3dDblZranpnPT0ifQ.d3jJ0CllUQ5Csykjf8XgJXvDbw9aj86F2Pm6_deIFYxhYnUUqFzEVqyP7N-st-snURAZjtriIp3_JsOH_XhIAg",   // device NATS JWT
+    .secret  = "SUAI4MPKKMNG5QLR3BZ2NLJJITYEQHPCWO7I2MV2UQOTXLDXCKMUJOK7JA",   // device NKey seed
     .mode    = RELAY_MODE_PRODUCTION,
 };
 
@@ -49,18 +69,13 @@ static const relay_device_config_t k_device_config = {
 
 static EventGroupHandle_t wifi_event_group;
 const int WIFI_CONNECTED_BIT = BIT0;
-static bool wifi_auto_reconnect = true;
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
                                 int32_t event_id, void* event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (wifi_auto_reconnect) {
-            esp_wifi_connect();
-        } else {
-            ESP_LOGW(TAG, "WiFi disconnected (auto-reconnect disabled)");
-        }
+        esp_wifi_connect();
         xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
@@ -96,34 +111,73 @@ static void wifi_init(void) {
 }
 
 // ============================================================================
-// Main Application
+// OTA hooks
+// ============================================================================
+
+// Decide whether/where to download. Leave *out_partition NULL to let the SDK
+// pick esp_ota_get_next_update_partition() (the inactive A/B slot). Return
+// false to veto (overridden by job->force_download).
+static bool ota_on_download(const relay_ota_job_t* job, const esp_partition_t** out_partition) {
+    (void)out_partition;  // NULL -> SDK default partition
+    ESP_LOGI(TAG, "OTA download: rollout=%s name=%s version=%s size=%u",
+             job->rollout_id, job->name, job->version, (unsigned)job->size);
+    // No-PSRAM tip: quiesce heavy worker tasks here to free heap + flash
+    // bandwidth for the TLS download, and re-enable them in on_post_install.
+    return true;
+}
+
+// Last gate before the reboot into the new image. Stop motors, flush state,
+// close files. Return false to veto (overridden by job->force_install).
+static bool ota_on_pre_install(const relay_ota_job_t* job) {
+    ESP_LOGI(TAG, "OTA pre-install: rollout=%s — quiescing before reboot", job->rollout_id);
+    return true;
+}
+
+// Apply the staged image. The default helper sets the boot partition and
+// reboots; it does NOT return on success.
+static void ota_on_install(const relay_ota_job_t* job, const esp_partition_t* partition) {
+    ESP_LOGW(TAG, "OTA installing rollout=%s -> rebooting into '%s'",
+             job->rollout_id, partition ? partition->label : "?");
+    relay_ota_default_install(partition);
+}
+
+// Runs on the NEW image's first boot (partition state PENDING_VERIFY). Return
+// true to commit (mark valid), false to roll back to the previous image. Do a
+// REAL health check in production — sensors reading? network up? critical
+// init OK? Returning true unconditionally defeats the rollback safety net.
+static bool ota_on_post_install(const relay_ota_job_t* job) {
+    ESP_LOGI(TAG, "OTA post-install health check: rollout=%s", job->rollout_id);
+    bool healthy = true;   // <-- replace with a real check
+    ESP_LOGI(TAG, "OTA post-install verdict: %s", healthy ? "COMMIT" : "ROLLBACK");
+    return healthy;
+}
+
+// ============================================================================
+// Main application
 // ============================================================================
 
 static void device_task(void* params) {
-    // Heap-allocate: RelayDevice contains large static buffers
+    // Heap-allocate: RelayDevice contains large static buffers.
     RelayDevice* device = new RelayDevice(k_device_config);
 
-    // --- Connection status ---
     device->connection.on_status([](relay_connection_status_t status) {
         switch (status) {
-            case RELAY_STATUS_CONNECTED:
-                ESP_LOGI(TAG, "=== CONNECTION: CONNECTED ===");
-                break;
-            case RELAY_STATUS_DISCONNECTED:
-                ESP_LOGW(TAG, "=== CONNECTION: DISCONNECTED ===");
-                break;
-            case RELAY_STATUS_RECONNECTING:
-                ESP_LOGW(TAG, "=== CONNECTION: RECONNECTING ===");
-                break;
-            case RELAY_STATUS_RECONNECTED:
-                ESP_LOGI(TAG, "=== CONNECTION: RECONNECTED ===");
-                break;
-            default:
-                break;
+            case RELAY_STATUS_CONNECTED:    ESP_LOGI(TAG, "=== CONNECTED ===");    break;
+            case RELAY_STATUS_DISCONNECTED: ESP_LOGW(TAG, "=== DISCONNECTED ==="); break;
+            case RELAY_STATUS_RECONNECTING: ESP_LOGW(TAG, "=== RECONNECTING ==="); break;
+            case RELAY_STATUS_RECONNECTED:  ESP_LOGI(TAG, "=== RECONNECTED ===");  break;
+            default: break;
         }
     });
 
-    // --- Connect ---
+    // Register OTA hooks BEFORE connect: the boot sequence (post-install
+    // verification of a freshly-flashed image) runs as soon as the SDK starts,
+    // and needs on_post_install in place.
+    device->ota.on_download(ota_on_download);
+    device->ota.on_pre_install(ota_on_pre_install);
+    device->ota.on_install(ota_on_install);
+    device->ota.on_post_install(ota_on_post_install);
+
     relay_err_t err = device->connect();
     if (err != RELAY_OK) {
         ESP_LOGE(TAG, "Connect failed: %d", err);
@@ -132,157 +186,61 @@ static void device_task(void* params) {
         return;
     }
 
-#if RELAY_ENABLE_CONFIG
-    // --- Test config.get() ---
-    device->config_mgr.get([](relay_err_t err, const char* data, size_t len) {
-        if (err == RELAY_OK) {
-            ESP_LOGI(TAG, "Config GET response: %.*s", (int)len, data);
-        } else {
-            ESP_LOGE(TAG, "Config GET failed: %d", err);
-        }
-    });
+    // Optional: ask "anything for me right now?" instead of waiting for the
+    // first poll tick. (Discovery also fires automatically on connect, on the
+    // >=30 min timer, and on every push nudge.)
+    device->ota.check();
 
-    // --- Test config.set() ---
-    cJSON* new_config = cJSON_CreateObject();
-    cJSON_AddNumberToObject(new_config, "sample_rate", 10);
-    cJSON_AddBoolToObject(new_config, "debug", true);
-    device->config_mgr.set(new_config, [](relay_err_t err) {
-        if (err == RELAY_OK) {
-            ESP_LOGI(TAG, "Config SET success");
-        } else {
-            ESP_LOGE(TAG, "Config SET failed: %d", err);
-        }
-    });
-    cJSON_Delete(new_config);
-#endif
-
-#if RELAY_ENABLE_COMMAND
-    device->command.listen("reboot", [](const cJSON* data) {
-        char* str = cJSON_PrintUnformatted(data);
-        ESP_LOGI(TAG, "Command 'reboot': %s", str ? str : "null");
-        free(str);
-        esp_restart();
-    });
-
-    device->command.listen("set_interval", [](const cJSON* data) {
-        char* str = cJSON_PrintUnformatted(data);
-        ESP_LOGI(TAG, "Command 'set_interval': %s", str ? str : "null");
-        free(str);
-    });
-#endif
-
-#if RELAY_ENABLE_RPC
-    device->rpc.listen("get_status", [](relay_rpc_request_t* req) {
-        ESP_LOGI(TAG, "RPC 'get_status' called");
-        cJSON* resp = cJSON_CreateObject();
-        cJSON_AddNumberToObject(resp, "uptime", 12345);
-        cJSON_AddNumberToObject(resp, "heap_free", esp_get_free_heap_size());
-        req->respond(resp);
-        cJSON_Delete(resp);
-    });
-
-    device->rpc.listen("ping", [](relay_rpc_request_t* req) {
-        cJSON* resp = cJSON_CreateObject();
-        cJSON_AddBoolToObject(resp, "pong", true);
-        req->respond(resp);
-        cJSON_Delete(resp);
-    });
-#endif
-
-    // --- Main loop ---
     int counter = 0;
     while (true) {
         device->process();
 
-#if RELAY_ENABLE_TELEMETRY
-        // Publish electrical telemetry every 10 seconds. publish_number is
-        // async — it queues onto the transport's publisher task and returns
-        // immediately. Offline messages stay in the queue and drain on
-        // reconnect (subject to RELAY_PUBLISH_QUEUE_SIZE backpressure).
-        //
-        // Each metric publishes independently, so a partial failure (e.g.
-        // queue full mid-batch) shows up per-metric instead of dropping
-        // the whole sample window.
-        if (counter % 100 == 0) {
-            float temperature = 20.0f + (float)(esp_random() % 100) / 10.0f;  // 20.0–29.9
-            relay_err_t err = device->telemetry.publish_number("temperature", temperature);
-            if (err == RELAY_OK)
-                ESP_LOGI(TAG, "Telemetry queued: temperature=%.2f", temperature);
-            else
-                ESP_LOGE(TAG, "Telemetry queue failed (temperature): %d", err);
-        }
-#endif
-
-// #if RELAY_ENABLE_EVENT
-//         // Send 4 events with different types every 60 seconds
-//         if (counter % 1000 == 0 && counter > 0) {
-//             device->event.send_number("heartbeat_num", 42.0);
-//             device->event.send_string("heartbeat_str", "alive");
-//             device->event.send_bool("heartbeat_bool", true);
-//             cJSON* obj = cJSON_CreateObject();
-//             cJSON_AddNumberToObject(obj, "uptime", 12345);
-//             cJSON_AddBoolToObject(obj, "ok", true);
-//             device->event.send_json("heartbeat_json", obj);
-//             cJSON_Delete(obj);
-//         }
-// #endif
-
-#if RELAY_ENABLE_LOG
-        // Periodic mixed-level logs — flushes every 5s or 15 entries.
+        // Surface OTA progress (~every 2s) for visibility.
         if (counter % 200 == 0) {
-            // Watch these across the chaos churn:
-            //  - heap / min_heap flat -> no leak across reconnects
-            //  - relay_process_stack_free stays well above 0 -> the 16 KB
-            //    stack holds the TLS handshake (no mcause=27 overflow)
-            TaskHandle_t proc = xTaskGetHandle("relay_process");
-            wifi_ap_record_t ap;
-            // rssi in dBm when associated; 0 means "not associated right now"
-            // (real RSSI is always negative) — handy during cage drops.
-            int rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
-            device->log.info("heartbeat tick=%d heap=%u min_heap=%u relay_process_stack_free=%u rssi=%d",
-                             counter,
-                             (unsigned)esp_get_free_heap_size(),
-                             (unsigned)esp_get_minimum_free_heap_size(),
-                             proc ? (unsigned)uxTaskGetStackHighWaterMark(proc) : 0u,
-                             rssi);
-        }
-        if (counter % 700 == 0 && counter > 0) {
-            device->log.warn("disk usage above threshold (%d%%)",
-                             80 + (int)(esp_random() % 20));
-        }
-        if (counter % 1500 == 0 && counter > 0) {
-            device->log.error("simulated fault code=0x%04x",
-                              (unsigned)(esp_random() & 0xFFFF));
-        }
-        // Burst test: trip the size-15 threshold.
-        if (counter == 3000) {
-            for (int i = 0; i < 18; i++) {
-                device->log.info("burst entry %d", i);
+            relay_ota_state_t st = device->ota.state();
+            if (st.phase != RELAY_OTA_IDLE) {
+                ESP_LOGI(TAG, "OTA state=%d rollout=%s %u/%u bytes",
+                         (int)st.phase, st.rollout_id,
+                         (unsigned)st.bytes_written, (unsigned)st.total_size);
             }
         }
-#endif
 
         counter++;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
-#if CHAOS_TEST
-// Forces a WiFi drop every 45s. wifi_event_handler re-associates automatically,
-// which drives the SDK through disconnect -> reconnect (and the TLS handshake
-// on the relay_process task) over and over — exercising all three fixes.
-static void chaos_task(void* params) {
-    while (true) {
-        vTaskDelay(pdMS_TO_TICKS(45000));
-        ESP_LOGW(TAG, "[CHAOS] forcing WiFi drop to exercise reconnect path");
-        esp_wifi_disconnect();
-    }
+// Seeed XIAO ESP32-C6: the WiFi RF path runs through an antenna switch that
+// must be powered on (plus an antenna-select line). Skip this and WiFi usually
+// fails to associate — the classic "C6 won't connect" trap. Pins/levels are
+// per Seeed's XIAO ESP32-C6 wiki; VERIFY for your board revision. Remove this
+// whole function + its call if you are not on a XIAO C6.
+static void xiao_c6_enable_antenna(void) {
+    gpio_reset_pin(GPIO_NUM_3);
+    gpio_set_direction(GPIO_NUM_3, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_3, 0);    // RF switch power: LOW = enabled
+    gpio_reset_pin(GPIO_NUM_14);
+    gpio_set_direction(GPIO_NUM_14, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_14, 0);   // antenna select: LOW = onboard, HIGH = external u.FL
 }
-#endif
 
 extern "C" void app_main(void) {
-    ESP_LOGI(TAG, "Relay Device SDK Example");
+    ESP_LOGI(TAG, "Relay Device SDK — OTA example");
 
+    // Print the running firmware version + which OTA slot booted. After an OTA
+    // this version changes (and the partition flips ota_0 <-> ota_1) — the
+    // clearest "did the update actually land?" signal.
+    const esp_app_desc_t* desc = esp_app_get_description();
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    ESP_LOGW(TAG, "==================================================");
+    ESP_LOGW(TAG, "  FIRMWARE VERSION : %s", desc ? desc->version : "?");
+    ESP_LOGW(TAG, "  RUNNING PARTITION: %s", running ? running->label : "?");
+    ESP_LOGW(TAG, "==================================================");
+
+    xiao_c6_enable_antenna();   // XIAO ESP32-C6 only — see note above
+
+    // NVS is required: the SDK persists OTA's pending-install and
+    // download-resume records here, and WiFi stores credentials.
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -293,8 +251,4 @@ extern "C" void app_main(void) {
     wifi_init();
 
     xTaskCreate(device_task, "device_task", 16384, NULL, 5, NULL);
-
-#if CHAOS_TEST
-    xTaskCreate(chaos_task, "chaos", 3072, NULL, 3, NULL);
-#endif
 }

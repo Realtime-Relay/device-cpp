@@ -49,7 +49,7 @@ device->rpc.listen("ping", [](relay_rpc_request_t* req) {
     cJSON* resp = cJSON_CreateObject();
     cJSON_AddBoolToObject(resp, "pong", true);
     req->respond(resp);
-    
+
     cJSON_Delete(resp);
 });
 
@@ -150,7 +150,7 @@ device->rpc.listen("get_status", [](relay_rpc_request_t* req) {
     cJSON_AddNumberToObject(resp, "uptime", 12345);
     cJSON_AddNumberToObject(resp, "heap_free", esp_get_free_heap_size());
     req->respond(resp);
-    
+
     cJSON_Delete(resp);
 });
 
@@ -159,7 +159,7 @@ device->rpc.listen("dangerous_op", [](relay_rpc_request_t* req) {
     cJSON* err = cJSON_CreateObject();
     cJSON_AddStringToObject(err, "message", "not allowed");
     req->error(err);
-    
+
     cJSON_Delete(err);
 });
 
@@ -278,21 +278,21 @@ int64_t sec = device->time.now_seconds();
 
 All SDK operations return `relay_err_t` error codes. No C++ exceptions.
 
-| Error Code | Description |
-|---|---|
-| `RELAY_OK` | Success |
-| `RELAY_ERR_BUFFERED` | Deprecated. Kept for ABI compatibility, no longer returned by any API. |
-| `RELAY_ERR_NOT_CONNECTED` | Operation requires active connection |
-| `RELAY_ERR_TIMEOUT` | Request/reply timed out |
-| `RELAY_ERR_VALIDATION` | Invalid metric name, schema type mismatch, or bad subject token |
-| `RELAY_ERR_DUPLICATE_LISTENER` | Listener with this name already registered |
-| `RELAY_ERR_CONNECT_FAILED` | NATS connection failed |
-| `RELAY_ERR_PUBLISH_FAILED` | JetStream publish failed |
-| `RELAY_ERR_SUBSCRIBE_FAILED` | Subscription creation failed |
-| `RELAY_ERR_BUFFER_FULL` | Publish queue full (only surfaced under `RELAY_PUBLISH_BACKPRESSURE=1`) |
-| `RELAY_ERR_INVALID_CONFIG` | Missing required config fields |
-| `RELAY_ERR_PAYLOAD_TOO_LARGE` | Message exceeds `RELAY_PUBLISH_PAYLOAD_SIZE` |
-| `RELAY_ERR_INTERNAL` | SDK internal failure (e.g. RTOS primitive could not be allocated on connect) |
+| Error Code                     | Description                                                                  |
+| ------------------------------ | ---------------------------------------------------------------------------- |
+| `RELAY_OK`                     | Success                                                                      |
+| `RELAY_ERR_BUFFERED`           | Deprecated. Kept for ABI compatibility, no longer returned by any API.       |
+| `RELAY_ERR_NOT_CONNECTED`      | Operation requires active connection                                         |
+| `RELAY_ERR_TIMEOUT`            | Request/reply timed out                                                      |
+| `RELAY_ERR_VALIDATION`         | Invalid metric name, schema type mismatch, or bad subject token              |
+| `RELAY_ERR_DUPLICATE_LISTENER` | Listener with this name already registered                                   |
+| `RELAY_ERR_CONNECT_FAILED`     | NATS connection failed                                                       |
+| `RELAY_ERR_PUBLISH_FAILED`     | JetStream publish failed                                                     |
+| `RELAY_ERR_SUBSCRIBE_FAILED`   | Subscription creation failed                                                 |
+| `RELAY_ERR_BUFFER_FULL`        | Publish queue full (only surfaced under `RELAY_PUBLISH_BACKPRESSURE=1`)      |
+| `RELAY_ERR_INVALID_CONFIG`     | Missing required config fields                                               |
+| `RELAY_ERR_PAYLOAD_TOO_LARGE`  | Message exceeds `RELAY_PUBLISH_PAYLOAD_SIZE`                                 |
+| `RELAY_ERR_INTERNAL`           | SDK internal failure (e.g. RTOS primitive could not be allocated on connect) |
 
 ## Async Publishing
 

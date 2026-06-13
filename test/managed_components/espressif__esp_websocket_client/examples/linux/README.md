@@ -6,10 +6,10 @@ This example demonstrates the ESP websocket client using the `linux` target. It 
 
 To compile and execute this example on Linux need to set target `linux`
 
-* Debian/Ubuntu: `sudo apt-get install -y libbsd-dev`
-* Fedora/RHEL: `sudo dnf install libbsd-devel`
-* Arch: `sudo pacman -S libbsd`
-* Alpine: `sudo apk add libbsd-dev`
+- Debian/Ubuntu: `sudo apt-get install -y libbsd-dev`
+- Fedora/RHEL: `sudo dnf install libbsd-devel`
+- Arch: `sudo pacman -S libbsd`
+- Alpine: `sudo apk add libbsd-dev`
 
 ```
 idf.py --preview set-target linux
@@ -45,4 +45,5 @@ I (76829207) websocket: Sending fragmented text message
 ```
 
 ## Coverage Reporting
+
 For generating a coverage report, it's necessary to enable `CONFIG_GCOV_ENABLED=y` option. Set the following configuration in your project's SDK configuration file (`sdkconfig.ci.coverage`, `sdkconfig.ci.linux` or via `menuconfig`):
