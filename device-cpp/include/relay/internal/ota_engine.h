@@ -88,9 +88,13 @@ static bool relay_ota_job_from_json(const cJSON* j, relay_ota_job_t* out) {
 
     char rt[24];
     copy_field(rt, sizeof(rt), j, "request_type");
-    out->request_type = (strcmp(rt, "DOWNLOAD_INSTALL") == 0)
-        ? RELAY_OTA_DOWNLOAD_INSTALL
-        : RELAY_OTA_DOWNLOAD_ONLY;
+    if (strcmp(rt, "INSTALL_ONLY") == 0) {
+        out->request_type = RELAY_OTA_INSTALL_ONLY;
+    } else if (strcmp(rt, "DOWNLOAD_INSTALL") == 0) {
+        out->request_type = RELAY_OTA_DOWNLOAD_INSTALL;
+    } else {
+        out->request_type = RELAY_OTA_DOWNLOAD_ONLY;
+    }
 
     cJSON* fd = cJSON_GetObjectItem(j, "force_download");
     out->force_download = fd && cJSON_IsTrue(fd);
@@ -144,10 +148,18 @@ inline void OTAManager::subscribe_updates() {
         }
         relay_ota_job_t job;
         if (relay_ota_job_from_json(root, &job)) {
-            // A nudge is an explicit "do this now" (fresh activation or retry),
-            // so clear any prior handled/failed block for this rollout.
+            // A nudge is an explicit "do this now" (fresh activation, retry,
+            // or install-later), so clear any prior handled/failed block.
             OTAManager::s_self_->handled_rollout_[0] = '\0';
-            OTAManager::s_self_->reconcile(&job);
+            // INSTALL_ONLY skips the download path entirely — used when the
+            // engine knows the image is already staged on this device (e.g.
+            // resume after DOWNLOAD_ONLY parked at DOWNLOADED, or an explicit
+            // install-later push).
+            if (job.request_type == RELAY_OTA_INSTALL_ONLY) {
+                OTAManager::s_self_->handle_install_only(&job);
+            } else {
+                OTAManager::s_self_->reconcile(&job);
+            }
         } else {
             RELAY_LOGW(RELAY_OTA_TAG, "nudge: payload missing rollout_id/firmware_id");
         }
@@ -302,6 +314,81 @@ inline void OTAManager::reconcile(const relay_ota_job_t* job) {
         inflight_rollout_[0] = '\0';
         dl_task_ = nullptr;
     }
+}
+
+
+// INSTALL_ONLY entry. The engine has told us the image is already on flash —
+// either we previously did a DOWNLOAD_ONLY for this version, or it ended up on
+// the inactive partition through some other path. We:
+//   1. dedup if we're ALREADY running this version (push INSTALLED, done)
+//   2. find the next-update partition and verify the staged image header
+//      really has the requested version (otherwise we'd boot the wrong app)
+//   3. honor the on_pre_install veto (unless force_install)
+//   4. write the NVS pending record + report INSTALLING + invoke the install
+//      hook (or the default reboot-into-target). The boot sequence on the new
+//      image commits and reports INSTALLED, same as the DOWNLOAD_INSTALL path.
+//
+// Failure modes: "no ota partition" / "no staged image" / "staged version
+// mismatch". A retry from the operator (which arrives as a fresh
+// firmware_update with the regular DOWNLOAD_INSTALL request_type) will then
+// download the image properly.
+inline void OTAManager::handle_install_only(const relay_ota_job_t* job) {
+    if (!job) return;
+
+    const char* running = relay::internal::ota_detail::running_version();
+    RELAY_LOGI(RELAY_OTA_TAG, "install_only rollout=%s version=%s (running=%s)",
+               job->rollout_id, job->version, running);
+
+    // 1. Dedup against the running app.
+    if (strcmp(running, job->version) == 0) {
+        RELAY_LOGI(RELAY_OTA_TAG, "install_only: already running %s", job->version);
+        push_status(job->rollout_id, "INSTALLED", nullptr);
+        return;
+    }
+
+    // 2. Inactive (next-update) partition must carry the requested version.
+    const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
+    if (!part) {
+        push_status(job->rollout_id, "FAILED", "no ota partition");
+        return;
+    }
+    esp_app_desc_t desc;
+    esp_err_t e = esp_ota_get_partition_description(part, &desc);
+    if (e != ESP_OK) {
+        RELAY_LOGW(RELAY_OTA_TAG, "install_only: partition has no app_desc (e=%d)", (int)e);
+        push_status(job->rollout_id, "FAILED", "no staged image");
+        return;
+    }
+    if (strcmp(desc.version, job->version) != 0) {
+        RELAY_LOGW(RELAY_OTA_TAG, "install_only: staged='%s' want='%s'",
+                   desc.version, job->version);
+        push_status(job->rollout_id, "FAILED", "staged version mismatch");
+        return;
+    }
+
+    // 3. pre_install veto (rolled-up review point before we touch otadata).
+    if (on_pre_install_ && !on_pre_install_(job) && !job->force_install) {
+        push_status(job->rollout_id, "VETOED", "pre_install veto");
+        return;
+    }
+
+    // 4. Persist pending + invoke install. Identical to the DOWNLOAD_INSTALL
+    // tail so the boot-sequence logic doesn't need to know which path got us
+    // here.
+    relay::internal::ota_nvs::PendingInstall pend;
+    memset(&pend, 0, sizeof(pend));
+    strncpy(pend.rollout_id, job->rollout_id, sizeof(pend.rollout_id) - 1);
+    strncpy(pend.target_version, job->version, sizeof(pend.target_version) - 1);
+    pend.target_addr = part->address;
+    relay::internal::ota_nvs::write_pending(pend);
+
+    set_state(RELAY_OTA_INSTALLING, job->rollout_id, 0, 0);
+    push_status(job->rollout_id, "INSTALLING", nullptr);
+
+    if (on_install_) on_install_(job, part);
+    else             relay_ota_default_install(part);
+
+    RELAY_LOGW(RELAY_OTA_TAG, "install_only on_install returned without reboot (staged)");
 }
 
 

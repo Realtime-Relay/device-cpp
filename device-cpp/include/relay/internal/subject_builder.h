@@ -89,6 +89,8 @@ static inline relay_err_t subject_ota_status(char* out, size_t cap,
 }
 
 // Engine -> device immediate-action nudge: import.{org}.{env}.ota.{device}.firmware_update
+// Payload carries job.request_type (DOWNLOAD_ONLY | DOWNLOAD_INSTALL | INSTALL_ONLY) so
+// the same subject handles fresh deploys, staged-only downloads, and install-later pushes.
 static inline relay_err_t subject_ota_firmware_update(char* out, size_t cap,
     const char* org_id, const char* env, const char* device_id) {
     int n = snprintf(out, cap, "import.%s.%s.ota.%s.firmware_update", org_id, env, device_id);

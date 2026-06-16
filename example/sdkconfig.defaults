@@ -29,7 +29,7 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # compares against the rollout's firmware version. BUMP this for each new
 # build you upload (e.g. 1.0.0 -> 1.0.1) so the device sees it as new.
 CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
-CONFIG_APP_PROJECT_VER="1.0.1"
+CONFIG_APP_PROJECT_VER="1.0.0"
 
 # TLS/SSL
 CONFIG_ESP_TLS_USING_MBEDTLS=y

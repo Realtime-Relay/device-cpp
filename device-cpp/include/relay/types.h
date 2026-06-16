@@ -148,12 +148,8 @@
 #endif
 
 // Internal NATS endpoint
-// #ifndef RELAY_NATS_URL
-// #define RELAY_NATS_URL "wss://api.relay-x.io:4422"
-// #endif
-
 #ifndef RELAY_NATS_URL
-#define RELAY_NATS_URL "ws://192.168.68.100:4422"
+#define RELAY_NATS_URL "wss://api.relay-x.io:4422"
 #endif
 
 // TLS on the NATS transport. Default ON. Set to 0 for local development

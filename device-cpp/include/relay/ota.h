@@ -119,7 +119,8 @@ class RelayTransport;
 
 typedef enum {
     RELAY_OTA_DOWNLOAD_ONLY = 0,    // stage bytes, do not install
-    RELAY_OTA_DOWNLOAD_INSTALL      // download then install
+    RELAY_OTA_DOWNLOAD_INSTALL,     // download then install
+    RELAY_OTA_INSTALL_ONLY          // install the already-staged image; do not download
 } relay_ota_request_type_t;
 
 // Phase reported in the OTAManager::state() snapshot (device-local view).
@@ -243,6 +244,7 @@ private:
     void     subscribe_updates();
     void     poll_job();                       // request job.poll, feed reconcile()
     void     reconcile(const relay_ota_job_t* job);
+    void     handle_install_only(const relay_ota_job_t* job); // INSTALL_ONLY: verify staged then install
     void     run_boot_sequence();              // pending-install record at boot
     void     push_status(const char* rollout_id, const char* phase, const char* error);
     void     fetch_token();                    // accounts.user.get_http_token (cached)
