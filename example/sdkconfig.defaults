@@ -11,8 +11,25 @@ CONFIG_FREERTOS_HZ=1000
 # LWIP
 CONFIG_LWIP_MAX_SOCKETS=16
 
-# Partition table
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# Flash size — XIAO ESP32-C6 has 4 MB. IDF defaults to 2 MB, which is too
+# small for two OTA app slots; this MUST be set or the partition table fails.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# Partition table — custom two-OTA layout (ota_0 / ota_1 / otadata). The
+# built-in TWO_OTA table's 1.25 MB slots are tight for a full WiFi+TLS app;
+# partitions.csv gives ~1.86 MB slots. Without OTA partitions, OTA is impossible.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Rollback safety net: a new image that crash-loops before on_post_install
+# commits it is auto-reverted by the bootloader (spec: native_safety_net).
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# App version — written into esp_app_desc.version, which the OTA dedup check
+# compares against the rollout's firmware version. BUMP this for each new
+# build you upload (e.g. 1.0.0 -> 1.0.1) so the device sees it as new.
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="1.0.0"
 
 # TLS/SSL
 CONFIG_ESP_TLS_USING_MBEDTLS=y

@@ -30,6 +30,12 @@
 #ifndef RELAY_ENABLE_LOG
 #define RELAY_ENABLE_LOG 1
 #endif
+// OTA defaults OFF: it pulls heavier deps (app_update / esp_http_client) and
+// requires an OTA-capable partition table (ota_0/ota_1/otadata). Opt in with
+// -DRELAY_ENABLE_OTA=1 (and provide the partition table + NVS).
+#ifndef RELAY_ENABLE_OTA
+#define RELAY_ENABLE_OTA 0
+#endif
 
 // Buffer size defaults
 #ifndef RELAY_MAX_SUBJECT_LEN

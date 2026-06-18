@@ -21,7 +21,10 @@ endif()
 idf_component_register(
     SRCS "src/cJSON.c"
     INCLUDE_DIRS include
-    REQUIRES esp-tls mbedtls lwip ${OPTIONAL_REQUIRES}
+    # OTA deps (app_update/esp_http_client/nvs_flash/esp_app_format) are always
+    # listed so relay/ota.h resolves; the code is compiled only when the
+    # consumer sets -DRELAY_ENABLE_OTA=1 (the headers are #if-guarded).
+    REQUIRES esp-tls mbedtls lwip app_update esp_http_client nvs_flash esp_app_format ${OPTIONAL_REQUIRES}
 )
 
 if(WEBSOCKET_AVAILABLE)

@@ -18,17 +18,20 @@ This example shows how to set up and communicate over a websocket.
 ## Quick Start
 
 1. **Install dependencies:**
+
    ```bash
    pip install -r esp-protocols/ci/requirements.txt
    ```
 
 2. **Configure and build:**
+
    ```bash
    idf.py menuconfig  # Configure WiFi/Ethernet and WebSocket URI
    idf.py build
    ```
 
 3. **Flash and monitor:**
+
    ```bash
    idf.py -p PORT flash monitor
    ```
@@ -46,38 +49,40 @@ This example can be executed on any ESP32 board, the only required interface is 
 
 ### Configure the project
 
-* Open the project configuration menu (`idf.py menuconfig`)
-* Configure Wi-Fi or Ethernet under "Example Connection Configuration" menu.
-* Configure the websocket endpoint URI under "Example Configuration", if "WEBSOCKET_URI_FROM_STDIN" is selected then the example application will connect to the URI it reads from stdin (used for testing)
-* To test a WebSocket client example over TLS, please enable one of the following configurations: `CONFIG_WS_OVER_TLS_MUTUAL_AUTH` or `CONFIG_WS_OVER_TLS_SERVER_AUTH`. See the sections below for more details.
+- Open the project configuration menu (`idf.py menuconfig`)
+- Configure Wi-Fi or Ethernet under "Example Connection Configuration" menu.
+- Configure the websocket endpoint URI under "Example Configuration", if "WEBSOCKET_URI_FROM_STDIN" is selected then the example application will connect to the URI it reads from stdin (used for testing)
+- To test a WebSocket client example over TLS, please enable one of the following configurations: `CONFIG_WS_OVER_TLS_MUTUAL_AUTH` or `CONFIG_WS_OVER_TLS_SERVER_AUTH`. See the sections below for more details.
 
 ### Pre-configured SDK Configurations
 
 This example includes several pre-configured `sdkconfig.ci.*` files for different testing scenarios:
 
-* **sdkconfig.ci** - Default configuration with WebSocket over Ethernet (IP101 PHY, ESP32, IPv6) and hardcoded URI.
-* **sdkconfig.ci.plain_tcp** - WebSocket over plain TCP (no TLS, URI from stdin) using Ethernet (IP101 PHY, ESP32, IPv6).
-* **sdkconfig.ci.mutual_auth** - WebSocket with mutual TLS authentication (client/server certificate verification, skips CN check) and URI from stdin.
-* **sdkconfig.ci.dynamic_buffer** - WebSocket with dynamic buffer allocation, Ethernet (IP101 PHY, ESP32, IPv6), and hardcoded URI.
+- **sdkconfig.ci** - Default configuration with WebSocket over Ethernet (IP101 PHY, ESP32, IPv6) and hardcoded URI.
+- **sdkconfig.ci.plain_tcp** - WebSocket over plain TCP (no TLS, URI from stdin) using Ethernet (IP101 PHY, ESP32, IPv6).
+- **sdkconfig.ci.mutual_auth** - WebSocket with mutual TLS authentication (client/server certificate verification, skips CN check) and URI from stdin.
+- **sdkconfig.ci.dynamic_buffer** - WebSocket with dynamic buffer allocation, Ethernet (IP101 PHY, ESP32, IPv6), and hardcoded URI.
 
 Example:
+
 ```
 idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.ci.plain_tcp" build
 ```
 
 ### Server Certificate Verification
 
-* Mutual Authentication: When `CONFIG_WS_OVER_TLS_MUTUAL_AUTH=y` is enabled, it's essential to provide valid certificates for both the server and client.
+- Mutual Authentication: When `CONFIG_WS_OVER_TLS_MUTUAL_AUTH=y` is enabled, it's essential to provide valid certificates for both the server and client.
   This ensures a secure two-way verification process.
-* Server-Only Authentication: To perform verification of the server's certificate only (without requiring a client certificate), set `CONFIG_WS_OVER_TLS_SERVER_AUTH=y`.
+- Server-Only Authentication: To perform verification of the server's certificate only (without requiring a client certificate), set `CONFIG_WS_OVER_TLS_SERVER_AUTH=y`.
   This method skips client certificate verification.
-* Example below demonstrates how to generate a new self signed certificates for the server and client using the OpenSSL command line tool
+- Example below demonstrates how to generate a new self signed certificates for the server and client using the OpenSSL command line tool
 
 Please note: This example represents an extremely simplified approach to generating self-signed certificates/keys with a single common CA, devoid of CN checks, lacking password protection, and featuring hardcoded key sizes and types. It is intended solely for testing purposes.
 In the outlined steps, we are omitting the configuration of the CN (Common Name) field due to the context of a testing environment. However, it's important to recognize that the CN field is a critical element of SSL/TLS certificates, significantly influencing the security and efficacy of HTTPS communications. This field facilitates the verification of a website's identity, enhancing trust and security in web interactions. In practical deployments beyond testing scenarios, ensuring the CN field is accurately set is paramount for maintaining the integrity and reliability of secure communications
 
 ### Generating a self signed Certificates with OpenSSL manually
-* The example below outlines the process for creating new certificates for both the server and client using OpenSSL, a widely-used command line tool for implementing TLS protocol:
+
+- The example below outlines the process for creating new certificates for both the server and client using OpenSSL, a widely-used command line tool for implementing TLS protocol:
 
 ```
 Generate the CA's Private Key;
@@ -116,9 +121,11 @@ it is included only for demonstration.
 ### Certificate Generation Options
 
 #### Option 1: Manual OpenSSL Commands
+
 Follow the step-by-step process in the section above to understand certificate generation.
 
 #### Option 2: Automated Script
+
 **Note:** Test certificates are already available in the example. If you want to regenerate them or create new ones, use the provided `generate_certs.sh` script:
 
 ```bash
@@ -140,6 +147,7 @@ This script automatically generates all required certificates in the correct dir
 If you encounter certificate verification failures due to CN mismatch, you have two options:
 
 1. **Recommended (Secure):** Regenerate certificates with the correct CN:
+
    ```bash
    ./generate_certs.sh <actual_hostname_or_ip>
    ```
@@ -149,6 +157,7 @@ If you encounter certificate verification failures due to CN mismatch, you have 
    ⚠️ **WARNING:** This option disables an important security check and should **NEVER** be used in production environments. It makes your application vulnerable to man-in-the-middle attacks.
 
 #### Option 3: Online Certificate Generators
+
 - **mkcert**: `install mkcert` then `mkcert -install` and `mkcert localhost`
 - **Let's Encrypt**: For production certificates (free, automated renewal)
 - **Online generators**: Search for "self-signed certificate generator" online
@@ -161,7 +170,7 @@ Build the project and flash it to the board, then run monitor tool to view seria
 idf.py -p PORT flash monitor
 ```
 
-(To exit the serial monitor, type ``Ctrl-]``.)
+(To exit the serial monitor, type `Ctrl-]`.)
 
 See the [ESP-IDF Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/index.html) for full steps to configure and use ESP-IDF to build projects.
 
@@ -180,16 +189,19 @@ pip install -r esp-protocols/ci/requirements.txt
 After installing the dependencies, you can run the pytest tests:
 
 Run all tests in current directory:
+
 ```
 pytest .
 ```
 
 Run specific test file:
+
 ```
 pytest pytest_websocket.py
 ```
 
 To specify the target device or serial port, use:
+
 ```
 pytest --target esp32 --port /dev/ttyUSB0
 ```
@@ -223,7 +235,6 @@ W (9162) WEBSOCKET: Received=hello 0003
 
 ```
 
-
 ## WebSocket Test Server
 
 ### Standalone Test Server
@@ -233,6 +244,7 @@ This example includes a standalone WebSocket test server (`websocket_server.py`)
 #### Quick Start
 
 **Plain WebSocket (No TLS):**
+
 ```bash
 # Plain WebSocket server (no encryption)
 python websocket_server.py
@@ -242,6 +254,7 @@ python websocket_server.py --port 9000
 ```
 
 **Server-Only Authentication:**
+
 ```bash
 # TLS WebSocket server (ESP32 verifies server)
 python websocket_server.py --tls
@@ -251,6 +264,7 @@ python websocket_server.py --port 9000 --tls
 ```
 
 **Mutual Authentication:**
+
 ```bash
 # TLS with client certificate verification (both verify each other)
 python websocket_server.py --tls --client-verify
@@ -260,6 +274,7 @@ python websocket_server.py --port 9000 --tls --client-verify
 ```
 
 #### Server Features
+
 - **Echo functionality** - Automatically echoes back received messages
 - **TLS support** - Secure WebSocket (WSS) connections
 - **Client certificate verification** - Mutual authentication support
@@ -269,17 +284,20 @@ python websocket_server.py --port 9000 --tls --client-verify
 #### Verification Modes
 
 **Plain WebSocket (No TLS):**
+
 - No certificate verification on either side
 - Use for local testing or trusted networks
 - Configuration: `CONFIG_WS_OVER_TLS_MUTUAL_AUTH=n` and `CONFIG_WS_OVER_TLS_SERVER_AUTH=n`
 
 **Server-Only Authentication (`--tls` without `--client-verify`):**
+
 - ESP32 verifies the server's certificate
 - Server does NOT verify the ESP32's certificate
 - Use when you trust the client but want to verify the server
 - Configuration: `CONFIG_WS_OVER_TLS_SERVER_AUTH=y`
 
 **Mutual Authentication (`--tls --client-verify`):**
+
 - ESP32 verifies the server's certificate
 - Server verifies the ESP32's certificate
 - Use when both parties need to authenticate each other
@@ -288,6 +306,7 @@ python websocket_server.py --port 9000 --tls --client-verify
 #### Usage Examples
 
 **Plain WebSocket (No TLS or Client Verification):**
+
 ```bash
 # Basic server (port 8080)
 python websocket_server.py
@@ -297,6 +316,7 @@ python websocket_server.py --port 9000
 ```
 
 **Server-Only Authentication (ESP32 verifies server, server doesn't verify ESP32):**
+
 ```bash
 # TLS server without client verification
 python websocket_server.py --tls
@@ -306,6 +326,7 @@ python websocket_server.py --port 9000 --tls
 ```
 
 **Mutual Authentication (Both ESP32 and server verify each other's certificates):**
+
 ```bash
 # TLS server with client certificate verification
 python websocket_server.py --tls --client-verify
@@ -352,11 +373,13 @@ if __name__ == '__main__':
 ### Common Issues
 
 **Connection failed:**
+
 - Verify WiFi/Ethernet configuration in `idf.py menuconfig`
 - Check if the WebSocket server is running and accessible
 - Ensure the URI is correct (use `wss://` for TLS, `ws://` for plain TCP)
 
 **TLS certificate errors:**
+
 - **Certificate verification failed:** The most common cause is CN mismatch. Ensure the server certificate's Common Name matches the hostname/IP you're connecting to:
   - Check your connection URI (e.g., if connecting to `wss://192.168.1.100:8080`, the certificate CN must be `192.168.1.100`)
   - Regenerate certificates with the correct CN: `./generate_certs.sh <your_hostname_or_ip>`
@@ -365,11 +388,13 @@ if __name__ == '__main__':
 - Ensure the CA certificate used to sign the server certificate is loaded on the ESP32
 
 **Build errors:**
+
 - Clean build: `idf.py fullclean`
 - Check ESP-IDF version compatibility
 - Verify all dependencies are installed
 
 **Test failures:**
+
 - Ensure the device is connected and accessible via the specified port
 - Check that the target device matches the configuration (`--target esp32`)
 - Verify pytest dependencies are installed correctly

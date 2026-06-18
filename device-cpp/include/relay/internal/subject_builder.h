@@ -75,6 +75,34 @@ static inline relay_err_t subject_schema_get(char* out, size_t cap, const char* 
     return (n > 0 && (size_t)n < cap) ? RELAY_OK : RELAY_ERR_VALIDATION;
 }
 
+// ─── OTA subjects ───────────────────────────────────────────
+// Device-facing OTA subjects are PREFIX-LESS ({org}.{env}.ota.{device}.{action});
+// the ota-engine speaks export.*/route.* on the service-account side and the
+// NATS account import/export config maps them. The device's API key grants
+// publish+subscribe on {org}.*.ota.*.* and publish on api.iot.ota.{org}.>.
+
+// Device -> engine status push: {org}.{env}.ota.{device}.status
+static inline relay_err_t subject_ota_status(char* out, size_t cap,
+    const char* org_id, const char* env, const char* device_id) {
+    int n = snprintf(out, cap, "%s.%s.ota.%s.status", org_id, env, device_id);
+    return (n > 0 && (size_t)n < cap) ? RELAY_OK : RELAY_ERR_VALIDATION;
+}
+
+// Engine -> device immediate-action nudge: import.{org}.{env}.ota.{device}.firmware_update
+// Payload carries job.request_type (DOWNLOAD_ONLY | DOWNLOAD_INSTALL | INSTALL_ONLY) so
+// the same subject handles fresh deploys, staged-only downloads, and install-later pushes.
+static inline relay_err_t subject_ota_firmware_update(char* out, size_t cap,
+    const char* org_id, const char* env, const char* device_id) {
+    int n = snprintf(out, cap, "import.%s.%s.ota.%s.firmware_update", org_id, env, device_id);
+    return (n > 0 && (size_t)n < cap) ? RELAY_OK : RELAY_ERR_VALIDATION;
+}
+
+// Device -> engine FIFO poll (Svcm endpoint, request/reply): api.iot.ota.{org}.job.poll
+static inline relay_err_t subject_ota_job_poll(char* out, size_t cap, const char* org_id) {
+    int n = snprintf(out, cap, "api.iot.ota.%s.job.poll", org_id);
+    return (n > 0 && (size_t)n < cap) ? RELAY_OK : RELAY_ERR_VALIDATION;
+}
+
 } // namespace internal
 } // namespace relay
 

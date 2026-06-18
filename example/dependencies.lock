@@ -16,6 +16,6 @@ dependencies:
 direct_dependencies:
 - espressif/esp_websocket_client
 - idf
-manifest_hash: c67d1f8a2325c8824f74486c61ee1a6d55373bcb9125d8e22344fc3b1a974a7d
+manifest_hash: c533de54f4074a6b66838c85688228637040b7b2af32c3bcc2fdbec9ebfc1cac
 target: esp32c6
 version: 3.0.0
