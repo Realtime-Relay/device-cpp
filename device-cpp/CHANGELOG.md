@@ -2,6 +2,43 @@
 
 All notable changes to the RelayX C++ Device SDK are documented here.
 
+## [0.2.0] - 2026-06-18
+
+### Added
+
+- **Over-the-air firmware updates (`device.ota`).** A desired-state OTA client
+  for ESP32. Two discovery paths feed one pipeline: a PUSH nudge
+  (`firmware_update`, sent only when this rollout is the device's FIFO head) for
+  immediacy, and an authoritative POLL (`job.poll`) on connect, every >=30 min,
+  on manual `check()`, after every terminal status, and immediately before
+  install. The SDK owns the download mechanics (presigned-URL fetch, streaming
+  into the inactive A/B partition, SHA-256 verify, HTTP Range resume); the
+  application owns install through four hooks: `on_download()`,
+  `on_pre_install()`, `on_install()`, and `on_post_install()`. Reboot-spanning
+  state (pending install, rollback report) is persisted in NVS, so the
+  post-reboot verify/rollback sequence survives a power cycle. `check()` forces
+  a discovery poll and `state()` returns a progress snapshot.
+
+- **Compile-time OTA configuration.** `RELAY_OTA_POLL_INTERVAL_MIN` (default 45,
+  hard floor 30) tunes the poll cadence, and `RELAY_OTA_HTTP_TX_BUFFER`
+  (floor 1024) sizes the request buffer for long presigned URLs.
+
+### Changed
+
+- **OTA is opt-in and OFF by default.** Set `RELAY_ENABLE_OTA` to `1` to compile
+  it in (the example does `#define RELAY_ENABLE_OTA 1` before including the SDK;
+  a build-time compile definition works too). All OTA headers are `#if`-guarded
+  so existing builds are unaffected. When enabled, the consumer must supply an OTA-capable partition
+  table (`ota_0`/`ota_1`/`otadata`) and NVS. The component now always lists the
+  OTA dependencies (`app_update`, `esp_http_client`, `nvs_flash`,
+  `esp_app_format`) so `relay/ota.h` resolves even when the feature is compiled
+  out.
+
+### Notes
+
+- No breaking changes. With `RELAY_ENABLE_OTA` unset, the public API and runtime
+  behaviour are identical to 0.1.7.
+
 ## [0.1.7] - 2026-06-09
 
 ### Fixed

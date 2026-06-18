@@ -274,6 +274,81 @@ int64_t sec = device->time.now_seconds();
 
 `time.now()` does NOT require an active connection - it uses the system clock.
 
+### Over-the-Air Updates (OTA)
+
+OTA is **opt-in and off by default** — it pulls heavier dependencies and needs an
+OTA-capable partition table. Enable it before including the SDK:
+
+```cpp
+#define RELAY_ENABLE_OTA 1
+#include "relay/device.h"
+```
+
+Requirements when enabled:
+- A partition table with two app slots and an OTA data partition (`ota_0`,
+  `ota_1`, `otadata`) plus an `nvs` partition (reboot-spanning state lives there).
+- The OTA components (`app_update`, `esp_http_client`, `nvs_flash`,
+  `esp_app_format`) — already listed by the SDK's `CMakeLists.txt`.
+
+The SDK owns the download mechanics (presigned-URL fetch, streaming into the
+inactive A/B partition, SHA-256 verify, HTTP Range resume) and the FIFO discovery
+loop. **You own install** through four hooks. Register them *before* `connect()` —
+the post-reboot verification of a freshly flashed image runs as soon as the SDK
+starts and needs `on_post_install` in place.
+
+```cpp
+// Decide whether/where to download. Leave *out_partition NULL to let the SDK
+// pick the inactive A/B slot. Return false to veto (unless job->force_download).
+static bool on_download(const relay_ota_job_t* job, const esp_partition_t** out_partition) {
+    (void)out_partition;            // NULL -> SDK default partition
+    return true;
+}
+
+// Last gate before the reboot into the new image: stop motors, flush state,
+// close files. Return false to veto (unless job->force_install).
+static bool on_pre_install(const relay_ota_job_t* job) { 
+    return true; 
+}
+
+// Apply the staged image. The default helper sets the boot partition and
+// reboots; it does NOT return on success.
+static void on_install(const relay_ota_job_t* job, const esp_partition_t* partition) {
+    relay_ota_default_install(partition);
+}
+
+// Runs on the NEW image's first boot (partition state PENDING_VERIFY).
+// Return true to commit, false to roll back to the previous image.
+// Do a REAL health check here — returning true blindly defeats the rollback net.
+static bool on_post_install(const relay_ota_job_t* job) {
+    bool healthy = /* sensors reading? network up? critical init OK? */ true;
+    return healthy;
+}
+
+// ...register before connect()
+device->ota.on_download(on_download);
+device->ota.on_pre_install(on_pre_install);
+device->ota.on_install(on_install);
+device->ota.on_post_install(on_post_install);
+
+device->connect();
+
+// Optional: ask "anything for me right now?" instead of waiting for the first
+// poll. Discovery also fires on connect, on the >=30 min timer, and on every
+// server push nudge.
+device->ota.check();
+
+// Progress snapshot (not a callback) — safe to read from your loop.
+relay_ota_state_t st = device->ota.state();
+if (st.phase != RELAY_OTA_IDLE) {
+    ESP_LOGI(TAG, "OTA %d: %u/%u bytes (rollout=%s)",
+             (int)st.phase, (unsigned)st.bytes_written,
+             (unsigned)st.total_size, st.rollout_id);
+}
+```
+
+Tune the discovery cadence with `RELAY_OTA_POLL_INTERVAL_MIN` (default 45, hard
+floor 30). See `example/` for a complete, partition-table-included project.
+
 ## Error Handling
 
 All SDK operations return `relay_err_t` error codes. No C++ exceptions.
